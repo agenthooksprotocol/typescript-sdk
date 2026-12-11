@@ -495,13 +495,13 @@ test("immediate abort returns an interrupted result without auth, delivery or co
   let pulls = 0;
   const { client, seen } = setup([[]], undefined, {
     auth: {
-      credential() {
+      bearerToken() {
         authCalls++;
         throw new Error("must not request credentials");
       },
-      challenge() {
+      authProvider() {
         authCalls++;
-        throw new Error("must not process a challenge");
+        throw new Error("must not resolve OAuth provider");
       },
     },
   });

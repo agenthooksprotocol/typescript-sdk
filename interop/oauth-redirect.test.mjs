@@ -2,7 +2,7 @@ import test from "node:test";
 import assert from "node:assert/strict";
 import { createServer } from "node:http";
 import { listen } from "./common.mjs";
-import { accessToken, fixtureAuth, fixtureFetch } from "./security.mjs";
+import { accessToken, fixtureAuth, fixtureFetch, resolveFixtureToken } from "./security.mjs";
 test("OAuth refuses redirects without forwarding client credentials to another origin", async () => {
   let leakedRequests = 0,
     issuerRequests = 0,
@@ -88,29 +88,27 @@ test("fixture auth keeps event credentials out of anonymous and separately authe
     });
     const url = "https://receiver.example/shared";
     assert.equal(
-      (await provider.authenticate({ url, purpose: "event" })).token,
+      await resolveFixtureToken(provider, { url, purpose: "event" }),
       "TEST-ONLY-event-token",
     );
     assert.equal(
-      await provider.authenticate({ url, purpose: "upload" }),
+      await resolveFixtureToken(provider, { url, purpose: "upload" }),
       undefined,
     );
     assert.equal(
-      (
-        await provider.authenticate({
-          url,
-          purpose: "upload",
-          authentication: {
-            type: "bearer",
-            tokenEnv: name,
-          },
-        })
-      ).token,
+      await resolveFixtureToken(provider, {
+        url,
+        purpose: "upload",
+        authentication: {
+          type: "bearer",
+          tokenEnv: name,
+        },
+      }),
       "TEST-ONLY-upload-token",
     );
     // Even a reference named like the fixture event source must not leak it.
     await assert.rejects(
-      provider.authenticate({
+      resolveFixtureToken(provider, {
         url,
         purpose: "upload",
         authentication: {
@@ -127,7 +125,7 @@ test("fixture auth keeps event credentials out of anonymous and separately authe
       },
     ])
       assert.equal(
-        await fixtureAuth(config).authenticate({ url, purpose: "upload" }),
+        await resolveFixtureToken(fixtureAuth(config), { url, purpose: "upload" }),
         undefined,
       );
   } finally {

@@ -4,7 +4,7 @@ export { SettlementDecodeError } from "./settlement.js";
 export { ConfigurationError } from "./types.js";
 export type {
   Event, EventType, HarnessValue, HarnessEvent, BoundaryInput, EventInput,
-  HooksOptions, BoundaryOptions, DeliveryDiagnostic, DeliveryAuthFailure,
+  HooksOptions, BoundaryOptions, DeliveryDiagnostic,
   InitializationDiagnostic, ConfigurationSkipCode,
   BoundaryState, BoundaryResult, AcceptedResponse, ConfigurationIssue,
 } from "./types.js";
@@ -13,13 +13,29 @@ export { contract } from "./contracts.js";
 export type { Codec, BoundaryContracts, PayloadContract, ToolBeforeInput, ToolBeforeResult } from "./contracts.js";
 export { form } from "./forms.js";
 export type { Form, FormResult } from "./forms.js";
-export { auth } from "./auth.js";
-export { AuthError, normalizeAuthTarget } from "./auth-routing.js";
-export type { AuthErrorCode, AuthRecovery, AuthTarget, AuthCompositionOptions } from "./auth-routing.js";
+export {
+  auth,
+  OAuthError,
+  UnauthorizedError,
+  ClientCredentialsProvider,
+  InMemoryOAuthClientProvider,
+  resolveBearerToken,
+  resolveOAuthProvider,
+  defaultResolveEnvironmentVariable,
+} from "./auth.js";
 export type {
-  Credential, AuthContext, DeliveryCredential, DeliveryAuthContext,
-  AuthChallengeContext, DeliveryAuthProvider, PreparedEndpoint, OAuthClient, AuthorizationRequest,
-  OAuthMetadata, TokenRequest, AuthorizationCodeRequest, AuthOptions, AuthProvider,
+  AuthContext,
+  SecretResolver,
+  AuthProviderResolver,
+  ClientAuthOptions,
+  AuthResult,
+  OAuthClientProvider,
+  OAuthTokens,
+  OAuthClientMetadata,
+  OAuthClientInformation,
+  OAuthClientInformationFull,
+  OAuthProtectedResourceMetadata,
+  OAuthMetadata,
 } from "./auth.js";
 export { Attachment, AttachmentContent, ContentManager } from "./content.js";
 export type { ContentUploadRequest, ContentManagerOptions } from "./content.js";

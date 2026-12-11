@@ -60,7 +60,7 @@ function auth(mode, role) {
 const require = createRequire(
   new URL("../packages/sdk/package.json", import.meta.url),
 );
-const { Hooks, auth: sdkAuth, Attachment } = await import(
+const { Hooks, ClientCredentialsProvider, Attachment } = await import(
   require.resolve("agenthooksprotocol/client")
 );
 const { hooks: serverHooks, attachments } = await import(
@@ -181,11 +181,11 @@ for (const [transport, mode, authenticatedUpload] of [
       }
       const handler = async (incoming, outgoing) => {
         try {
+          const hasBody = incoming.method !== "GET" && incoming.method !== "HEAD";
           const request = new Request(`${origin}${incoming.url}`, {
             method: incoming.method,
             headers: incoming.headers,
-            body: Readable.toWeb(incoming),
-            duplex: "half",
+            ...(hasBody ? { body: Readable.toWeb(incoming), duplex: "half" } : {}),
           });
           let response;
           if (incoming.url === "/token") {
@@ -285,15 +285,33 @@ for (const [transport, mode, authenticatedUpload] of [
       }
     `,
           );
-        const provider = sdkAuth({
-          async authenticate(context, options) {
-            if (context.purpose === "upload")
-              return sdkAuth.authenticate(context, options);
-            assert.equal(context.purpose, "event");
-            if (mode === "none" || mode === "mtls") return undefined;
-            if (mode === "workload") return { token: credentials.assertion };
-            return sdkAuth.authenticate(context, options);
-          },
+        const oauthProvider =
+          mode === "oauth"
+            ? new ClientCredentialsProvider({
+                clientId: "test-client",
+                clientSecret: "TEST-ONLY-client-secret",
+                tokenEndpointAuthMethod: "client_secret_post",
+              })
+            : undefined;
+        const provider = {
+          ...(mode === "workload"
+            ? {
+                bearerToken(context) {
+                  return context.purpose === "upload"
+                    ? undefined
+                    : credentials.assertion;
+                },
+              }
+            : {}),
+          ...(oauthProvider
+            ? {
+                authProvider(context) {
+                  return context.purpose === "upload"
+                    ? undefined
+                    : oauthProvider;
+                },
+              }
+            : {}),
           resolveEnvironmentVariable(name) {
             assert.equal(name, "AHP_TEST_UPLOAD_TOKEN");
             return "TEST-ONLY-upload-token";
@@ -303,25 +321,7 @@ for (const [transport, mode, authenticatedUpload] of [
               ? credentials.token
               : "TEST-ONLY-client-secret";
           },
-          async discover() {
-            return {
-              client: {
-                issuer: origin,
-                resource: origin,
-                clientId: "test-client",
-                clientSecretRef: "secret",
-                flow: "client_credentials",
-              },
-              metadata: {
-                issuer: origin,
-                token_endpoint: origin + "/token",
-                grant_types_supported: ["client_credentials"],
-                token_endpoint_auth_methods_supported: ["client_secret_post"],
-              },
-            };
-          },
-          allowedLoopbackOrigins: [origin],
-        });
+        };
         const upload = {
           endpoint: origin + "/upload",
           timeoutMs: 5000,

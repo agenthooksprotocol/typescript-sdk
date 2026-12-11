@@ -219,10 +219,10 @@ export async function runCompaction(
             },
         sessionEnd: { observe: true },
       },
-      auth: auth({
+      auth: {
         resolveEnvironmentVariable: (name) =>
           name === "UPLOAD" ? "fixture-upload" : "fixture-event",
-      }),
+      },
     },
   );
   /**

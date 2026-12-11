@@ -1,14 +1,13 @@
 import { HookOperationalError } from "../errors.js";
-import { auth, type AuthContext, type AuthProvider } from "./auth.js";
+import {
+  defaultResolveEnvironmentVariable,
+  type AuthContext,
+  type SecretResolver,
+} from "./auth.js";
 
 type HeaderSource = { valueEnv: string } | { valueRef: string };
 type HeaderEntry = readonly [string, string | HeaderSource];
-export type HeaderSecrets = Partial<
-  Pick<
-    AuthProvider,
-    "resolveEnvironmentVariable" | "resolveCredentialReference"
-  >
->;
+export type HeaderSecrets = SecretResolver;
 
 function invalid(): never {
   throw new HookOperationalError(
@@ -85,12 +84,11 @@ export async function resolveHeaders(
           "valueEnv" in source
             ? await (
                 secrets?.resolveEnvironmentVariable ??
-                auth.resolveEnvironmentVariable
-              ).call(secrets ?? auth, source.valueEnv, context)
-            : await (
-                secrets?.resolveCredentialReference ??
-                auth.resolveCredentialReference
-              ).call(secrets ?? auth, source.valueRef, context);
+                defaultResolveEnvironmentVariable
+              ).call(secrets, source.valueEnv, context)
+            : secrets?.resolveCredentialReference
+              ? await secrets.resolveCredentialReference(source.valueRef, context)
+              : undefined;
         if (value === "") failed();
       }
       context.signal.throwIfAborted();

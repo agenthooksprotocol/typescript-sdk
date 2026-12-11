@@ -36,8 +36,17 @@ import { Attachment, ContentManager, UploadLimiter, createSharedContentManager }
 import { composeResponseAsync, normalizeEffects, type ComposedEffect } from "./composition.js";
 import { runtimeInteger } from "../runtime-integer.js";
 import { admitContracts, decodeContract, encodeContract, freezeContractValue, type ToolBeforeInput, type ToolBeforeResult } from "./contracts.js";
-import { auth, classifyAuthError } from "./auth.js";
-import { bearerParameters } from "./challenge.js";
+import {
+  auth as oauthAuth,
+  UnauthorizedError,
+  extractResourceMetadataUrl,
+  parseWWWAuthenticate,
+} from "../oauth/index.js";
+import {
+  resolveBearerToken,
+  resolveOAuthProvider,
+  validateBearerToken,
+} from "./auth.js";
 import { isEventType, validateWire } from "./validation.js";
 import {
   ConfigurationError,
@@ -49,7 +58,6 @@ import {
   type EventType,
   type HooksOptions,
   type DeliveryDiagnostic,
-  type DeliveryAuthFailure,
   type ConfigurationSkipCode,
   type InitializationDiagnostic,
 } from "./types.js";
@@ -58,19 +66,13 @@ import {
 type UnavailableBackend = {
   readonly index: number;
   readonly backend: Backend;
-  /** Consecutive failed attempts since initialization or the last host prepare. */
+  /** Consecutive failed attempts since initialization. */
   failures: number;
-  /** Earliest backoff re-attempt; undefined when only a host prepare re-attempts. */
-  retryAt: number | undefined;
-  /** A successful host prepare for the event endpoint makes it eligible at once. */
-  prepared: boolean;
+  /** Earliest backoff re-attempt. */
+  retryAt: number;
 };
 /** Stored skip diagnostics per backend; older ones are dropped. */
 const MAX_DIAGNOSTICS_PER_BACKEND = 10;
-/** Compare endpoint URLs in their normalized form. */
-function sameUrl(left: string, right: string): boolean {
-  try { return new URL(left).href === new URL(right).href; } catch { return false; }
-}
 /** JSON-RPC method-not-found: the backend has no configuration advertisement. */
 const METHOD_NOT_FOUND = -32601;
 
@@ -171,19 +173,10 @@ export class Hooks {
   private readonly unavailable = new Map<string, UnavailableBackend>();
   /** The single shared admission re-attempting unavailable backends, while running. */
   private admission: Promise<void> | undefined;
-  private unsubscribePrepared: (() => void) | undefined;
-  /** Discovery-configured backends, for matching host prepares. */
-  private readonly discovered = new Map<string, Backend>();
-  /** Host prepares seen per backend, so one arriving during an attempt is not lost. */
-  private readonly prepares = new Map<string, number>();
-  /** Discovery attempts in flight; prepare notifications are needed only while > 0 or a backend is unavailable. */
-  private attempts = 0;
   private readonly managers = new Set<ContentManager>();
   private readonly pending = new Set<Promise<unknown>>();
-  private readonly provider;
   private readonly uploadLimiter: UploadLimiter;
   private readonly deliveryHeaders = new Map<string, ReturnType<typeof validateHeaders>>();
-  private readonly authContexts = new Map<string, any>();
   private manifest!: StaticCapabilityManifest;
   private configured = false;
   private closed?: Promise<void>;
@@ -212,7 +205,6 @@ export class Hooks {
         manifestMetadata: structuredClone(options.manifestMetadata),
       }),
     };
-    this.provider = options.auth ?? auth();
     // Explicit subscriptions retain synchronous routing and lazy transport setup.
     // Omitted subscriptions discover defaults during initialized, before dispatch.
     // Configuration failures retain the Promise contract.
@@ -383,7 +375,6 @@ export class Hooks {
         (backend.subscriptions as Subscription[]).forEach((subscription, index) =>
           group.push({ backend, subscription, index, transport }));
       } else {
-        this.discovered.set(backend.id, backend);
         discoveries.push(this.discoverRoutes(position, backend).then(routes => { group.push(...routes); }));
       }
     }
@@ -397,23 +388,7 @@ export class Hooks {
         throw failed ? failed.reason : this.lifetime.signal.reason;
       }
       install();
-      this.syncPrepared();
     });
-  }
-
-  /** Subscribe to host prepares only while an attempt is in flight or a backend is unavailable,
-   * so an unclosed client is not kept referenced by a long-lived provider. */
-  private syncPrepared(): void {
-    const wanted = !this.lifetime.signal.aborted && (this.attempts > 0 || this.unavailable.size > 0);
-    if (wanted && !this.unsubscribePrepared && typeof this.provider.onPrepared === "function") {
-      try {
-        this.unsubscribePrepared = this.provider.onPrepared(endpoint => this.prepared(endpoint));
-      } catch { /* A provider without working notifications only loses prepare re-attempts. */ }
-    } else if (!wanted && this.unsubscribePrepared) {
-      const unsubscribe = this.unsubscribePrepared;
-      this.unsubscribePrepared = undefined;
-      try { unsubscribe(); } catch { /* Best effort. */ }
-    }
   }
 
   private transportFor(backend: Backend): BackendTransport {
@@ -444,24 +419,13 @@ export class Hooks {
       this.skip(position, backend, "configuration_invalid");
       return [];
     }
-    this.attempts++;
-    this.syncPrepared();
-    const preparesBefore = this.prepares.get(backend.id) ?? 0;
-    try {
-      const subscriptions = await this.discoverConfiguration(position, backend, transport, preparesBefore);
-      return subscriptions.map((subscription, index) => ({ backend, subscription, index, transport }));
-    } finally {
-      this.attempts--;
-    }
+    const subscriptions = await this.discoverConfiguration(position, backend, transport);
+    return subscriptions.map((subscription, index) => ({ backend, subscription, index, transport }));
   }
 
   /** Record a skip. Only `configuration_unavailable` is re-attempted before reinitialization. */
-  private skip(position: number, backend: Backend, code: ConfigurationSkipCode, failure?: DeliveryAuthFailure,
-    preparesBefore = this.prepares.get(backend.id) ?? 0): void {
-    this.initializationDiagnostics.push({ backendId: backend.id, code, ...(failure ? {
-      authError: failure.code, recovery: failure.recovery,
-      ...(failure.requiredScopes ? { requiredScopes: failure.requiredScopes } : {}),
-    } : {}) });
+  private skip(position: number, backend: Backend, code: ConfigurationSkipCode): void {
+    this.initializationDiagnostics.push({ backendId: backend.id, code });
     // Keep only the latest diagnostics per backend.
     const own = this.initializationDiagnostics.flatMap((diagnostic, index) => diagnostic.backendId === backend.id ? [index] : []);
     if (own.length > MAX_DIAGNOSTICS_PER_BACKEND) this.initializationDiagnostics.splice(own[0]!, 1);
@@ -469,33 +433,14 @@ export class Hooks {
       this.unavailable.delete(backend.id);
       return;
     }
-    // A host prepare during this attempt makes the backend eligible at once and resets its backoff.
-    const prepared = (this.prepares.get(backend.id) ?? 0) !== preparesBefore;
-    const failures = (prepared ? 0 : this.unavailable.get(backend.id)?.failures ?? 0) + 1;
-    // Backoff only when there is no auth error or its recovery is retry: login,
-    // configure and none need a host prepare (or reinitialization) first.
-    const backoff = failure === undefined || failure.recovery === "retry";
+    const failures = (this.unavailable.get(backend.id)?.failures ?? 0) + 1;
     const initial = this.options.configurationRetry?.initialDelayMs ?? 30_000;
     const maximum = this.options.configurationRetry?.maxDelayMs ?? 3_600_000;
     const delay = Math.min(maximum, initial * 2 ** Math.min(failures - 1, 52));
     this.unavailable.set(backend.id, {
-      index: position, backend, failures, prepared,
-      retryAt: backoff ? Date.now() + delay : undefined,
+      index: position, backend, failures,
+      retryAt: Date.now() + delay,
     });
-  }
-
-  /** A successful host prepare for a skipped backend's event endpoint resets its backoff. */
-  private prepared(endpoint: unknown): void {
-    if (this.lifetime.signal.aborted || typeof endpoint !== "object" || endpoint === null) return;
-    const { backendId, purpose, url } = endpoint as Partial<Record<"backendId" | "purpose" | "url", unknown>>;
-    if (purpose !== "event" || typeof backendId !== "string" || typeof url !== "string") return;
-    const backend = this.discovered.get(backendId);
-    if (!backend || backend.transport.type !== "http" || !sameUrl(String(backend.transport.url), url)) return;
-    this.prepares.set(backendId, (this.prepares.get(backendId) ?? 0) + 1);
-    const entry = this.unavailable.get(backendId);
-    if (!entry) return;
-    entry.prepared = true;
-    entry.failures = 0;
   }
 
   /**
@@ -507,10 +452,8 @@ export class Hooks {
   private admit(): Promise<void> {
     if (this.admission) return this.admission;
     const now = Date.now();
-    const due = [...this.unavailable.values()].filter(entry =>
-      entry.prepared || (entry.retryAt !== undefined && now >= entry.retryAt));
+    const due = [...this.unavailable.values()].filter(entry => now >= entry.retryAt);
     if (!due.length) return Promise.resolve();
-    for (const entry of due) entry.prepared = false;
     const work = (async () => {
       const results = await Promise.allSettled(due.map(async entry =>
         [entry, await this.discoverRoutes(entry.index, entry.backend)] as const));
@@ -529,15 +472,14 @@ export class Hooks {
         changed = true;
       }
       if (changed) this.routes.splice(0, this.routes.length, ...this.groups.flat());
-    })().finally(() => { this.admission = undefined; this.syncPrepared(); });
+    })().finally(() => { this.admission = undefined; });
     this.admission = work;
     return work;
   }
 
-  private async discoverConfiguration(position: number, backend: Backend, transport: BackendTransport,
-    preparesBefore: number): Promise<Subscription[]> {
-    const skip = (code: ConfigurationSkipCode, failure?: DeliveryAuthFailure) =>
-      this.skip(position, backend, code, failure, preparesBefore);
+  private async discoverConfiguration(position: number, backend: Backend, transport: BackendTransport): Promise<Subscription[]> {
+    const skip = (code: ConfigurationSkipCode) =>
+      this.skip(position, backend, code);
     const budget = deadlineAfter(this.options.configurationTimeoutMs ?? 5000, this.lifetime.signal);
     let retained = false;
     try {
@@ -577,15 +519,14 @@ export class Hooks {
     } catch (error) {
       // Cancellation propagates and emits no skip diagnostic.
       if (this.lifetime.signal.aborted) throw error;
-      const auth = authFailure(error);
       // Uncorrelated or malformed responses and unbuildable local transport
       // configuration are invalid; transport, timeout, HTTP status other than 200
       // and authentication failures are unavailable. A stdio frame for another
       // id is discarded by the transport, so it ends as a timeout.
-      const invalid = auth === undefined && error instanceof HookOperationalError &&
+      const invalid = error instanceof HookOperationalError &&
         (error.code === "MALFORMED_JSON_RPC" || error.code === "ID_MISMATCH" || error.code === "MALFORMED_JSON" ||
          error.code === "INVALID_CONFIG");
-      skip(invalid ? "configuration_invalid" : "configuration_unavailable", auth);
+      skip(invalid ? "configuration_invalid" : "configuration_unavailable");
       return [];
     } finally {
       budget.dispose();
@@ -593,8 +534,7 @@ export class Hooks {
     }
   }
 
-  // Each endpoint binding has its own provider context; upload auth never inherits
-  // event auth. Contexts belong to this Hooks instance, even with a shared provider.
+  // Authenticate HTTP deliveries via configured headers, static bearer, or MCP OAuthClientProvider.
   private async fetchAuthenticated(
     url: string,
     init: RequestInit,
@@ -605,34 +545,15 @@ export class Hooks {
     secureEndpoint(url);
     const signal = init.signal ?? this.lifetime.signal;
     signal.throwIfAborted();
-    const key = JSON.stringify([
-      backendId,
-      purpose,
-      url,
-      authentication ?? null,
-    ]);
-    let context = this.authContexts.get(key);
-    if (!context) {
-      context = {
-        url,
-        backendId,
-        purpose,
-        ...(authentication ? { authentication } : {}),
-        cache: new Map(),
-      };
-      this.authContexts.set(key, context);
-    }
-    // Challenge state belongs to this delivery attempt, never another caller.
-    context = { ...context };
+    const authContext = { backendId, url, purpose, signal };
     const entries = this.deliveryHeaders.get(backendId) ?? [];
     const configured = entries.length > 0
-      ? await raceAbort(resolveHeaders(entries, this.provider, { ...context, signal }), signal)
+      ? await raceAbort(resolveHeaders(entries, this.options.auth, authContext), signal)
       : new Headers();
     const explicitAuthorization = configured.has("authorization");
-    // Challenged replay: after the provider handles a 401 or Bearer 403
-    // insufficient_scope, replay once with the same id and buffered body, only
-    // for requests that expect a response. Notifications and uploads are never
-    // replayed; they rely on credentials sent on the first attempt.
+    // Challenged replay: after OAuth handles a 401 or Bearer 403 insufficient_scope,
+    // replay once with the same id and buffered body, only for requests that expect
+    // a response. Notifications and uploads are never replayed.
     let replaySafe = false;
     if (purpose === "event" && typeof init.body === "string") {
       try {
@@ -642,29 +563,50 @@ export class Hooks {
           Object.hasOwn(message, "id");
       } catch { /* Unknown request bodies are never replayed. */ }
     }
+    const oauthProvider = explicitAuthorization
+      ? undefined
+      : await raceAbort(
+          resolveOAuthProvider(
+            this.options.authProvider ?? this.options.auth?.authProvider,
+            authContext,
+          ),
+          signal,
+        );
     for (let attempt = 0; attempt < 2; attempt++) {
-      const credential = explicitAuthorization ? undefined : await raceAbort(
-        Promise.resolve(
-          this.provider.credential({ ...context, signal }),
-        ),
-        signal,
-      );
-      if (
-        !explicitAuthorization && !credential &&
-        (authentication !== undefined || context.challenged === true)
-      )
-        throw new Error("Authentication credential required");
       const headers = new Headers(init.headers);
       headers.delete("authorization");
-      if (credential) {
-        if (
-          typeof credential.token !== "string" ||
-          !credential.token ||
-          /[\s\x00-\x1f\x7f]/.test(credential.token) ||
-          credential.type !== "bearer"
-        )
-          throw new Error("Invalid authentication credential");
-        headers.set("authorization", `Bearer ${credential.token}`);
+      if (!explicitAuthorization) {
+        if (authentication?.type === "bearer") {
+          const token = await raceAbort(
+            resolveBearerToken(authentication, this.options.auth, authContext),
+            signal,
+          );
+          if (token) headers.set("authorization", `Bearer ${token}`);
+        } else if (oauthProvider) {
+          const tokens = await raceAbort(
+            Promise.resolve(oauthProvider.tokens()),
+            signal,
+          );
+          if (tokens?.access_token) {
+            headers.set(
+              "authorization",
+              `Bearer ${validateBearerToken(tokens.access_token)}`,
+            );
+          }
+        } else if (authentication?.type === "oauth") {
+          throw new UnauthorizedError("OAuth authentication requires an authProvider");
+        } else if (this.options.auth?.bearerToken !== undefined) {
+          const raw =
+            typeof this.options.auth.bearerToken === "function"
+              ? await raceAbort(
+                  Promise.resolve(this.options.auth.bearerToken(authContext)),
+                  signal,
+                )
+              : this.options.auth.bearerToken;
+          if (raw) {
+            headers.set("authorization", `Bearer ${validateBearerToken(raw)}`);
+          }
+        }
       }
       configured.forEach((value, name) => headers.set(name, value));
       const response = await raceAbort(
@@ -682,40 +624,44 @@ export class Hooks {
         }),
         signal,
       );
-      let authRejected = response.status === 401;
-      if (!explicitAuthorization && response.status === 403) {
-        try {
-          authRejected = bearerParameters(response.headers.get("www-authenticate") ?? undefined).get("error") === "insufficient_scope";
-        } catch { /* Malformed/ambiguous challenges do not authorize retry. */ }
+      if (explicitAuthorization || !oauthProvider || attempt === 1) {
+        return response;
       }
-      if (authRejected && !explicitAuthorization) {
-        try {
-          await raceAbort(
-            Promise.resolve(
-              this.provider.challenge({
-                ...context,
-                signal,
-                response,
-                credential,
-              }),
-            ),
-            signal,
-          );
-        } catch (error) {
-          void response.body?.cancel().catch(() => {});
-          throw error;
-        }
+      const challenge = parseWWWAuthenticate(
+        response.headers.get("www-authenticate"),
+      );
+      const authRejected =
+        response.status === 401 ||
+        (response.status === 403 && challenge?.error === "insufficient_scope");
+      if (!authRejected) return response;
+
+      const resourceMetadataUrl = extractResourceMetadataUrl(response);
+      const scope = challenge?.scope;
+      let result: "AUTHORIZED" | "REDIRECT";
+      try {
+        result = await raceAbort(
+          oauthAuth(oauthProvider, {
+            serverUrl: url,
+            resourceMetadataUrl,
+            scope,
+            fetchFn: this.options.fetch,
+          }),
+          signal,
+        );
+      } catch (error) {
+        void response.body?.cancel().catch(() => {});
+        throw error;
       }
-      if (explicitAuthorization || !authRejected || !replaySafe || attempt === 1) return response;
-      // The replay carries the challenge, its status and the credential it rejected, so
-      // the provider decides it as the same operation (scope contract v2, section 5).
-      context.challenged = true;
-      context.challenge = response.headers.get("www-authenticate") ?? undefined;
-      context.challengeStatus = response.status;
-      if (credential) context.rejectedCredential = credential; else delete context.rejectedCredential;
+      if (result === "REDIRECT") {
+        void response.body?.cancel().catch(() => {});
+        throw new UnauthorizedError(
+          "Authorization required; redirected to authorization endpoint",
+        );
+      }
+      if (!replaySafe) return response;
       void response.body?.cancel().catch(() => {});
     }
-    throw new Error("Authentication failed");
+    throw new UnauthorizedError("Authentication failed");
   }
 
   /** Generic typed boundary dispatch; named methods below cover the complete catalogue. */
@@ -1335,7 +1281,6 @@ export class Hooks {
       for (const exchange of this.activeElicitations) exchange.retired = true;
       this.lifetime.abort(new Error("Hooks closed"));
       this.unavailable.clear();
-      this.syncPrepared();
       this.closed = (async () => {
         await this.initialized.catch(() => {});
         await this.admission?.catch(() => {});
@@ -1346,7 +1291,6 @@ export class Hooks {
         );
         await Promise.allSettled([...this.managers].map((m) => m.close()));
         await Promise.allSettled([...this.pending]);
-        this.authContexts.clear();
         this.elicitations.clear();
         this.elicitationBytes = 0;
       })();
@@ -1730,35 +1674,19 @@ function cancellationCode(
 // Causes remain separate from delivery stage and never retain raw endpoint data.
 const diagnosticCauses = new WeakMap<
   DeliveryFailure,
-  Pick<DeliveryDiagnostic, "code" | "auth">
+  Pick<DeliveryDiagnostic, "code">
 >();
 function deliveryDiagnostic(error: DeliveryFailure): DeliveryDiagnostic {
   const cause = diagnosticCauses.get(error);
-  return { ...error, code: cause?.code ?? "transport", ...(cause?.auth ? { auth: cause.auth } : {}) };
-}
-/** The typed auth failure in a cause chain, re-validated so only safe fields survive. */
-function authFailure(cause: unknown): DeliveryDiagnostic["auth"] {
-  for (let current = cause, depth = 0; current && typeof current === "object" && depth < 4; depth++) {
-    let name: unknown, next: unknown;
-    try { ({ name, cause: next } = current as { name?: unknown; cause?: unknown }); } catch { return undefined; }
-    if (name === "AuthError") {
-      const error = classifyAuthError(current, "provider_failed");
-      return Object.freeze({ code: error.code, recovery: error.recovery,
-        ...(error.requiredScopes ? { requiredScopes: error.requiredScopes } : {}) });
-    }
-    current = next;
-  }
-  return undefined;
+  return { ...error, code: cause?.code ?? "transport" };
 }
 function diagnosticCause(
   cause: unknown,
   signal: AbortSignal | undefined,
   preparing: boolean,
   received: boolean,
-): Pick<DeliveryDiagnostic, "code" | "auth"> {
-  const code = classifyDiagnostic(cause, signal, preparing, received);
-  const auth = code === "cancelled" || code === "deadline_exceeded" ? undefined : authFailure(cause);
-  return auth ? { code, auth } : { code };
+): Pick<DeliveryDiagnostic, "code"> {
+  return { code: classifyDiagnostic(cause, signal, preparing, received) };
 }
 function classifyDiagnostic(
   cause: unknown,

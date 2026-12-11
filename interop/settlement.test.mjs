@@ -97,12 +97,10 @@ async function receiver(
       harness: { name: "test", version: "1" },
       source,
       capabilities,
-      auth: auth({
-        authenticate: async (context, options) =>
-          context.purpose === "upload"
-            ? auth.authenticate(context, options)
-            : { token: "settlement-token" },
-      }),
+      auth: {
+        bearerToken: (context) =>
+          context.purpose === "upload" ? undefined : "settlement-token",
+      },
     },
   );
   t.after(async () => {

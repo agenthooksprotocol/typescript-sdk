@@ -15,7 +15,7 @@ import {
   createContentAdapter,
   prepareRequestContent,
 } from "./content-upload.mjs";
-import { fixtureAuth, fixtureFetch } from "./security.mjs";
+import { fixtureAuth, fixtureFetch, resolveFixtureToken } from "./security.mjs";
 import { summarizeAccepted, matches } from "./evaluator.mjs";
 const { Hooks, BackendTransport } = sdkClient;
 const {
@@ -67,7 +67,7 @@ try {
     if (cfg.transport === "http") {
       // The canonical HTTP fixture binding exposes GET /capabilities.
       const url = new URL("/capabilities", cfg.endpoint).href;
-      const credential = await provider.authenticate({
+      const bearer = await resolveFixtureToken(provider, {
         url,
         purpose: "event",
         authentication: backend.authentication,
@@ -75,8 +75,8 @@ try {
       const response = await networkFetch(url, {
         redirect: "error",
         signal: AbortSignal.timeout(15000),
-        headers: credential
-          ? { authorization: `Bearer ${credential.token}` }
+        headers: bearer
+          ? { authorization: `Bearer ${bearer}` }
           : {},
       });
       if (!response.ok || !validateCapabilities(await response.json()).ok)

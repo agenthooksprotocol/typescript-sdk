@@ -11,7 +11,6 @@ import type {
 import type { Attachment, AttachmentContent } from "./content.js";
 import type { StdioSpawn } from "./transport.js";
 import type { BoundaryContracts } from "./contracts.js";
-import type { AuthErrorCode, AuthRecovery } from "./auth-routing.js";
 import type {
   Capabilities,
   ContentReference,
@@ -23,7 +22,7 @@ import type {
   StaticCapabilityManifest,
   ToolState, TextState, MessagesState, ElicitResultState,
 } from "../draft/raw.js";
-import type { DeliveryAuthProvider } from "./auth.js";
+import type { AuthProviderResolver, ClientAuthOptions } from "./auth.js";
 
 export type { Event } from "../draft/raw.js";
 export type { EventType } from "../draft/raw.js";
@@ -73,7 +72,11 @@ export interface HooksOptions {
   /** Static non-event advertisements. Event grants always come from capabilities.
    * Opaque extension data is not content and is never traversed for attachments. */
   manifestMetadata?: Omit<StaticCapabilityManifest, "events"> & { events?: never };
-  auth?: DeliveryAuthProvider;
+  /** MCP-compatible OAuthClientProvider (single instance or per-endpoint resolver).
+   * An existing `@modelcontextprotocol/sdk` `OAuthClientProvider` can be passed directly. */
+  authProvider?: AuthProviderResolver;
+  /** Optional secret resolution and static bearer/OAuth overrides. */
+  auth?: ClientAuthOptions;
   /** Trusted HTTP network adapter (for example, host-managed TLS). The SDK still
    * owns protocol/authentication and cancellation. Scope transport credentials
    * to their exact destination; upload requests must not inherit event TLS identity.
@@ -129,12 +132,6 @@ export interface DeliveryDiagnostic {
   code: DeliveryDiagnosticCode;
   failurePolicy?: "fail-open" | "fail-closed";
   syntheticDenial: boolean;
-  /**
-   * Present when endpoint authentication caused the failure: the safe `AuthError`
-   * code, its recovery and validated required scopes. `recovery: "login"` means
-   * the host should run its explicit login (`prepare`) for `backendId`.
-   */
-  auth?: DeliveryAuthFailure;
 }
 /** Why server-driven configuration discovery skipped a backend. */
 export type ConfigurationSkipCode =
@@ -142,25 +139,11 @@ export type ConfigurationSkipCode =
   | "configuration_invalid"
   | "no_applicable_subscriptions"
   | "configuration_local_secret";
-/**
- * A backend skipped by configuration discovery, in the protocol's shape. When
- * endpoint authentication made the configuration unavailable, `authError` is the
- * safe auth error code, `recovery` its paired recovery and `requiredScopes` any
- * validated required scopes. Never credentials, response bodies or event content.
- */
+/** A backend skipped by configuration discovery, in the protocol's shape. */
 export interface InitializationDiagnostic {
   backendId: string;
   code: ConfigurationSkipCode;
-  authError?: AuthErrorCode;
-  recovery?: AuthRecovery;
-  requiredScopes?: readonly string[];
 }
-/** Redacted `AuthError` fields; never tokens, URLs, bodies or provider causes. */
-export type DeliveryAuthFailure = Readonly<{
-  code: AuthErrorCode;
-  recovery: AuthRecovery;
-  requiredScopes?: readonly string[];
-}>;
 /** Immutable JSON snapshot, including nested candidate values and extensions. */
 // Bound recursive JSON extension types for TypeScript; runtime freezing has no
 // depth limit. Six levels cover the canonical containers and nested JSON data.

@@ -1,5 +1,8 @@
 /** TEST ONLY. Public synthetic secrets; HS256 models local trust, not production federation. */
-import { auth } from "agenthooksprotocol/client";
+import {
+  ClientCredentialsProvider,
+  type ClientAuthOptions,
+} from "agenthooksprotocol/client";
 import { createHmac, timingSafeEqual } from "node:crypto";
 
 const CLOCK = 1_893_456_000; // Fixed 2030-01-01T00:00:00Z, not wall-clock time.
@@ -155,10 +158,9 @@ export function createAuth() {
 }
 
 /** Host-owned synthetic trust; OAuth token exchange and bearer resolution stay SDK-owned. */
-export function clientAuth(mode: string, origin: string) {
+export function clientAuth(mode: string, _origin: string): ClientAuthOptions {
   const fixture = createAuth();
-  return auth({
-    allowedLoopbackOrigins: [origin],
+  return {
     resolveEnvironmentVariable: (name) =>
       name === "AHP_TEST_BEARER" ? fixture.credentials.bearer : undefined,
     resolveCredentialReference: (reference) =>
@@ -169,23 +171,17 @@ export function clientAuth(mode: string, origin: string) {
           : undefined,
     ...(mode === "workload"
       ? {
-          authenticate: async () => ({ token: fixture.assertion() }),
+          bearerToken: () => fixture.assertion(),
         }
       : {}),
-    discover: async () => ({
-      client: {
-        issuer: "https://issuer.interop.test",
-        resource: origin,
-        clientId: fixture.credentials.clientId,
-        clientSecretRef: "client-secret",
-        flow: "client_credentials" as const,
-      },
-      metadata: {
-        issuer: "https://issuer.interop.test",
-        token_endpoint: `${origin}/token`,
-        token_endpoint_auth_methods_supported: ["client_secret_post"],
-        grant_types_supported: ["client_credentials"],
-      },
-    }),
-  });
+    ...(mode === "oauth"
+      ? {
+          authProvider: new ClientCredentialsProvider({
+            clientId: fixture.credentials.clientId,
+            clientSecret: fixture.credentials.clientSecret,
+            tokenEndpointAuthMethod: "client_secret_post",
+          }),
+        }
+      : {}),
+  };
 }

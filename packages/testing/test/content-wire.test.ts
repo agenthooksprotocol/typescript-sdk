@@ -96,13 +96,12 @@ for (const selection of ["body", "metadata", "omit"] as const) {
             } } });
           },
           capabilities: { userMessageInbound: { observe: true } },
-          auth: auth({
-            authenticate: async (context) => ({
-              token: context.url.endsWith("/uploads")
+          auth: {
+            bearerToken: (context) =>
+              context.url.endsWith("/uploads")
                 ? "upload-only"
                 : "event-only",
-            }),
-          }),
+          },
         },
       );
       try {

@@ -5,7 +5,7 @@ import { createRequire } from "node:module";
 const require = createRequire(
   new URL("../packages/sdk/package.json", import.meta.url),
 );
-const { capabilityCount, Hooks, Attachment, auth, ConfigurationError } =
+const { capabilityCount, Hooks, Attachment, ClientCredentialsProvider, ConfigurationError } =
   await import(require.resolve("agenthooksprotocol/client"));
 
 const { hooks: serverHooks, attachments } = await import(
@@ -274,11 +274,11 @@ test("compound response rejects atomically once, then fail-closed observes uncal
 
 test("dispatch authentication failure honors fail-open without unauthenticated fallback", async () => {
   const s = await server((m, q, r) => reply(r, m));
-  const provider = auth({
-    authenticate: async () => {
+  const provider = {
+    bearerToken: async () => {
       throw new Error("secret must not appear");
     },
-  });
+  };
   const hooks = new Hooks(
     config(s.url, [sub(), sub({ failurePolicy: "fail-closed" })]),
     options({ auth: provider }),
@@ -297,28 +297,41 @@ test("dispatch authentication failure honors fail-open without unauthenticated f
 });
 
 test("top-level authentication override handles a challenge and replays the intercept once", async () => {
-  let calls = 0;
-  const s = await server((m, q, r, n) =>
-    n === 1
+  let eventCalls = 0;
+  const eventMessages = [];
+  const s = await server((m, q, r) => {
+    if (q.url.includes("well-known")) return r.writeHead(404).end();
+    if (q.url === "/token") {
+      return r
+        .writeHead(200, { "content-type": "application/json" })
+        .end(JSON.stringify({ access_token: "local-2", token_type: "Bearer" }));
+    }
+    eventMessages.push({ message: m, headers: q.headers });
+    return ++eventCalls === 1
       ? r
           .writeHead(401, { "www-authenticate": 'Bearer nonsense="ignored"' })
           .end()
-      : reply(r, m),
-  );
+      : reply(r, m);
+  });
+  const provider = new ClientCredentialsProvider({
+    clientId: "client",
+    clientSecret: "secret",
+  });
+  provider.saveTokens({ access_token: "local-1", token_type: "Bearer" });
   const hooks = new Hooks(
     config(s.url),
     options({
-      auth: auth({ authenticate: async () => ({ token: `local-${++calls}` }) }),
+      authProvider: provider,
     }),
   );
   try {
     const r = await hooks.dispatch("tool.before", tool());
     assert.equal(r.diagnostics.filter((d) => d.phase !== "observation").length, 0);
-    assert.equal(calls, 2);
-    assert.equal(s.messages.length, 2, "replayed exactly once");
-    assert.deepEqual(s.messages[1].message, s.messages[0].message, "replay keeps the JSON-RPC id and body");
-    assert.equal(s.messages[0].headers.authorization, "Bearer local-1");
-    assert.equal(s.messages[1].headers.authorization, "Bearer local-2");
+    assert.equal(eventCalls, 2);
+    assert.equal(eventMessages.length, 2, "replayed exactly once");
+    assert.deepEqual(eventMessages[1].message, eventMessages[0].message, "replay keeps the JSON-RPC id and body");
+    assert.equal(eventMessages[0].headers.authorization, "Bearer local-1");
+    assert.equal(eventMessages[1].headers.authorization, "Bearer local-2");
   } finally {
     await hooks.close();
     await s.close();
@@ -330,7 +343,7 @@ test("deadline bounds even an authentication override that ignores its signal", 
     config("http://127.0.0.1:1", [
       sub({ timeoutMs: 25, failurePolicy: "fail-closed" }),
     ]),
-    options({ auth: auth({ authenticate: () => new Promise(() => {}) }) }),
+    options({ auth: { bearerToken: () => new Promise(() => {}) } }),
   );
   try {
     const start = Date.now();
@@ -351,12 +364,12 @@ test("cancellation overrides fail-closed and close cancels pending work", async 
       sub({ timeoutMs: 10000, failurePolicy: "fail-closed" }),
     ]),
     options({
-      auth: auth({
-        authenticate: () => {
+      auth: {
+        bearerToken: () => {
           entered();
           return new Promise(() => {});
         },
-      }),
+      },
     }),
   );
   const work = hooks.dispatch("tool.before", tool());
@@ -481,12 +494,12 @@ test("uploads consume one raw snapshot, authenticate separately, and finish befo
       },
     }),
   );
-  const provider = auth({
+  const provider = {
     resolveCredentialReference(ref) {
       credentials.push(ref);
       return ref;
     },
-  });
+  };
   const hooks = new Hooks(
     config(s.url + "/event", subscriptions, {
       authentication: { type: "bearer", tokenRef: "event" },
@@ -562,15 +575,12 @@ test("observation failures are available when the boundary call settles", async 
   }
 });
 
-test("invalid and expired override credentials fail before a network request", async () => {
-  for (const credential of [
-    { token: "invalid\r\nheader" },
-    { token: "expired", expiresAt: 0 },
-  ]) {
+test("invalid override credentials fail before a network request", async () => {
+  for (const token of ["invalid\r\nheader", "has space"]) {
     const s = await server((m, q, r) => reply(r, m));
     const hooks = new Hooks(
       config(s.url),
-      options({ auth: auth({ authenticate: async () => credential }) }),
+      options({ auth: { bearerToken: async () => token } }),
     );
     try {
       const r = await hooks.dispatch("tool.before", tool());
@@ -853,7 +863,7 @@ test("no-auth override cannot bypass an explicit binding or retry a challenge an
           ? { authentication: { type: "bearer", tokenRef: "required" } }
           : {},
       ),
-      options({ auth: auth({ authenticate: async () => undefined }) }),
+      options({ auth: { bearerToken: async () => undefined } }),
     );
     try {
       const r = await hooks.dispatch("tool.before", tool());
@@ -961,12 +971,12 @@ for (const failure of ["timeout", "auth", "malformed"]) {
         },
         ...(failure === "auth"
           ? {
-              auth: auth({
-                authenticate: async () => {
+              auth: {
+                bearerToken: async () => {
                   if (++authentications === 2) throw new Error("unavailable");
-                  return { token: "local" };
+                  return "local";
                 },
-              }),
+              },
             }
           : {}),
       }),
@@ -1088,12 +1098,12 @@ test("caller cancellation interrupts observations within the pending boundary ca
         requests++;
         throw new Error("Canceled observation must not start a request");
       },
-      auth: auth({
-        authenticate: () => {
+      auth: {
+        bearerToken: () => {
           entered();
           return authentication;
         },
-      }),
+      },
     }),
   );
   try {

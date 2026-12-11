@@ -130,14 +130,10 @@ for (const name of ["compaction", "elicitation"])
                 harness: { name: "test", version: "1" },
                 source: "urn:test",
                 capabilities: { contextCompactBefore: { intercept: { deny: true } } },
-                auth: auth({
-                  authenticate(context, options) {
-                    if (context.authentication)
-                      return auth.authenticate(context, options);
-                    return Promise.resolve({ token: "TEST-event" });
-                  },
+                auth: {
+                  bearerToken: () => "TEST-event",
                   resolveEnvironmentVariable: () => "TEST-upload",
-                }),
+                },
               },
             );
             try {

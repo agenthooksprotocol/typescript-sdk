@@ -89,14 +89,10 @@ const clientOptions = (source, capabilities, token, harness, uploadToken) => ({
   harness,
   source,
   capabilities,
-  auth: auth({
-    authenticate: async (context, options) =>
-      context.purpose === "upload"
-        ? uploadToken
-          ? { token: uploadToken }
-          : auth.authenticate(context, options)
-        : { token },
-  }),
+  auth: {
+    bearerToken: (context) =>
+      context.purpose === "upload" ? uploadToken : token,
+  },
 });
 /**
  * @param {import("agenthooksprotocol/client").Hooks} client

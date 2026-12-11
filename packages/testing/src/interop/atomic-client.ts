@@ -167,7 +167,6 @@ export async function runAtomicInterop(): Promise<AtomicRow[]> {
           capabilities: {
             toolBefore: { intercept: { deny: true, allow: true, ask: true, message: true, returnResult: true, modifyInput: "replace-and-merge" } },
           },
-          auth: auth(),
         },
       );
       try {

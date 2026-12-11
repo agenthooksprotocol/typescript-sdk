@@ -201,7 +201,7 @@ test('consumer outcome exposes a single typed representation for each settled fa
   } finally { await hooks.close(); }
 });
 
-test('importing agenthooksprotocol/client does not load oauth4webapi', async () => {
+test('importing agenthooksprotocol entrypoints requires no oauth4webapi dependency', async () => {
   const { execFileSync } = await import('node:child_process');
   const hooks = 'export async function resolve(s, c, n) { if (s === "oauth4webapi") throw new Error("oauth4webapi loaded"); return n(s, c); }';
   const register = `import { register } from "node:module"; register(${JSON.stringify(`data:text/javascript,${encodeURIComponent(hooks)}`)});`;
@@ -209,6 +209,5 @@ test('importing agenthooksprotocol/client does not load oauth4webapi', async () 
     '--input-type=module', '-e', `await import(${JSON.stringify(specifier)})`], { cwd: new URL('..', import.meta.url), stdio: 'pipe' });
   run('agenthooksprotocol/client');
   run('agenthooksprotocol');
-  // Positive control: the guard does detect the OAuth subpath.
-  assert.throws(() => run('agenthooksprotocol/oauth'), /oauth4webapi loaded/);
+  run('agenthooksprotocol/oauth');
 });

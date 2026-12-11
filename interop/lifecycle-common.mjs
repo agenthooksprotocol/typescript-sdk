@@ -52,7 +52,7 @@ export async function control(endpoint, path, value) {
  * mode: "intercept" | "observe",
  * content?: import("agenthooksprotocol/client").ContentSelection,
  * bodySelected: boolean, upload?: import("agenthooksprotocol/client").ContentUpload,
- * auth: import("agenthooksprotocol/client").AuthProvider, fetch?: typeof globalThis.fetch}} options
+ * auth: import("agenthooksprotocol/client").ClientAuthOptions, fetch?: typeof globalThis.fetch}} options
  */
 export function lifecycleHooks(options) {
   const eventName = Object.entries(draft.events).find(
