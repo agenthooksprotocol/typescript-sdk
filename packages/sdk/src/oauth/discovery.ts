@@ -1,272 +1,295 @@
-import { AuthError, classifyAuthError, type DeliveryAuthContext } from "../client/auth.js";
-import { bearerParameters } from "../client/challenge.js";
-import { processDiscoveryResponse, type AuthorizationServer } from "oauth4webapi";
-import type { ClientConfig, ManagedOAuthOptions, NetworkPurpose, Operation, ResolvedTarget, StoredBinding } from "./types.js";
+/**
+ * OAuth discovery and WWW-Authenticate challenge parsing:
+ * - RFC 9728 Protected Resource Metadata
+ * - RFC 8414 Authorization Server Metadata + OpenID Connect Discovery fallback
+ * - RFC 6750 / RFC 9728 Bearer WWW-Authenticate parsing
+ */
 
-export type CachedBinding = Pick<StoredBinding, "issuer" | "resource" | "metadata">;
+import type {
+  FetchLike,
+  OAuthMetadata,
+  OAuthProtectedResourceMetadata,
+  WWWAuthenticateChallenge,
+} from "./types.js";
 
-/** Cancellation and deadlines keep native identity: AbortError reason or TimeoutError. */
-export function active(operation: Operation): void {
-  operation.signal.throwIfAborted();
-  if (Date.now() >= operation.deadline) throw new DOMException("OAuth operation deadline exceeded", "TimeoutError");
-}
+/**
+ * Parse the Bearer challenge from a `WWW-Authenticate` header value.
+ * Handles multiple comma-separated challenges, quoted strings with escapes,
+ * and unquoted token values. Returns `undefined` if no Bearer challenge is present.
+ */
+export function parseWWWAuthenticate(
+  header: string | null | undefined,
+): WWWAuthenticateChallenge | undefined {
+  if (!header || typeof header !== "string") return undefined;
 
-export function https(value: string): URL {
-  let url: URL;
-  try { url = new URL(value); } catch { throw new AuthError("untrusted_destination"); }
-  if (url.protocol !== "https:" || url.username || url.password || url.hash || value.includes("#")) {
-    throw new AuthError("untrusted_destination");
-  }
-  return url;
-}
+  // Tokenize challenges by scanning left-to-right so commas inside quoted strings
+  // do not split parameters or schemes.
+  const len = header.length;
+  let i = 0;
 
-const transport = new WeakSet<AuthError>(), refusals = new WeakSet<AuthError>(), destinations = new WeakSet<AuthError>();
-/** True for a host destination-policy refusal (`checkDestination`): it keeps the host's code. */
-export function isDestinationRefusal(error: unknown): boolean {
-  return error instanceof AuthError && destinations.has(error);
-}
-/** True when the host's selectClient rejected the binding: the only lookup policy refusal. */
-export function isPolicyRefusal(error: unknown): boolean {
-  return error instanceof AuthError && refusals.has(error);
-}
-/** Failures before the request reached the server: DNS, TCP connect, TLS handshake. */
-const PRE_SEND = /^(?:ENOTFOUND|EAI_AGAIN|ECONNREFUSED|EHOSTUNREACH|ENETUNREACH|EADDRNOTAVAIL|UND_ERR_CONNECT_TIMEOUT|EPROTO|CERT_.*|.*_CERT_.*|UNABLE_TO_.*|ERR_TLS_.*|ERR_SSL_.*)$/;
-function preSend(error: unknown): boolean {
-  // Node's fetch wraps the socket error in a TypeError; inspect the cause chain.
-  for (let current = error, depth = 0; current && depth < 4; depth++) {
-    let code: unknown, cause: unknown;
-    try { ({ code, cause } = current as { code?: unknown; cause?: unknown }); } catch { return false; }
-    if (typeof code === "string" && PRE_SEND.test(code)) return true;
-    current = cause;
-  }
-  return false;
-}
-/** Tag a renewal failure where the token endpoint provably did not process the request. */
-export function markTransport(error: AuthError): AuthError { transport.add(error); return error; }
-export function isTransportFailure(error: unknown): boolean {
-  return error instanceof AuthError && transport.has(error);
-}
+  const skipWs = () => {
+    while (i < len && (header[i] === " " || header[i] === "\t" || header[i] === ",")) {
+      i++;
+    }
+  };
 
-/** The host must enforce DNS/connect policy, not merely inspect this URL. */
-export async function checkedFetch(
-  url: string,
-  init: RequestInit,
-  purpose: NetworkPurpose,
-  options: ManagedOAuthOptions,
-  operation: Operation,
-): Promise<Response> {
-  const destination = https(url);
-  const original = destination.href;
-  active(operation);
-  try {
-    await options.checkDestination(destination, purpose, operation);
-  } catch (error) {
-    active(operation);
-    const refusal = classifyAuthError(error, "untrusted_destination");
-    destinations.add(refusal);
-    throw refusal;
-  }
-  active(operation);
-  if (destination.href !== original) throw new AuthError("untrusted_destination");
-  // Caller cancellation is honoured only before a token request is sent. Receiving its
-  // headers and body is bounded by the commit timeout instead, so an abort mid-flight
-  // never cuts off a response that may carry a rotated refresh token. fetch cannot report
-  // when bytes were written, so "sent" is approximated as "policyFetch was called":
-  // checkDestination and earlier steps stay abortable, and the caller always gets its
-  // abort promptly, but a stalled connect keeps the grant lock until the commit timeout.
-  const transfer: Operation = purpose === "token"
-    ? Object.freeze({ signal: AbortSignal.timeout(options.commitTimeoutMs ?? 30_000), deadline: Date.now() + (options.commitTimeoutMs ?? 30_000) })
-    : operation;
-  let response: Response;
-  try {
-    response = await options.policyFetch(url, { ...init, redirect: "error", signal: transfer.signal }, { purpose, operation: transfer });
-  } catch (error) {
-    if (purpose !== "token") active(operation);
-    const classified = classifyAuthError(error);
-    throw classified.code === "provider_failed" && preSend(error) ? markTransport(classified) : classified;
-  }
-  // A token response is never dropped for a late caller abort: its rotated refresh
-  // token must still be committed.
-  if (purpose !== "token") active(operation);
-  if (response.redirected || (response.url !== "" && response.url !== url)) {
-    throw new AuthError("untrusted_destination");
-  }
-  return response;
-}
+  const readToken = (): string => {
+    const start = i;
+    while (i < len && /[!#$%&'*+\-.^_`|~0-9A-Za-z]/.test(header[i]!)) {
+      i++;
+    }
+    return header.slice(start, i);
+  };
 
-function record(value: unknown): Record<string, unknown> {
-  if (typeof value !== "object" || value === null || Array.isArray(value)) throw new AuthError("discovery_failed");
-  return value as Record<string, unknown>;
-}
+  const readQuoted = (): string => {
+    // Assumes header[i] === '"'
+    i++;
+    let value = "";
+    while (i < len) {
+      const ch = header[i]!;
+      if (ch === "\\" && i + 1 < len) {
+        value += header[i + 1]!;
+        i += 2;
+      } else if (ch === '"') {
+        i++;
+        return value;
+      } else {
+        value += ch;
+        i++;
+      }
+    }
+    return value;
+  };
 
-function strings(value: unknown): string[] {
-  if (!Array.isArray(value) || value.some(item => typeof item !== "string" || item.length === 0)) {
-    throw new AuthError("discovery_failed");
-  }
-  return value as string[];
-}
+  while (i < len) {
+    skipWs();
+    if (i >= len) break;
 
-async function metadataAt(urls: readonly string[], options: ManagedOAuthOptions, operation: Operation, expectedResources?: ReadonlyMap<string, string>, expectedIssuer?: string): Promise<Record<string, unknown>> {
-  for (const url of new Set(urls)) {
-    const response = await checkedFetch(url, { headers: { Accept: "application/json" } }, "metadata", options, operation);
-    // A malformed or rejected document must never cause a downgrade to another location.
-    if (response.status === 404) continue;
-    if (!response.ok) throw new AuthError("discovery_failed");
-    try {
-      const body: unknown = expectedIssuer === undefined
-        ? await response.json()
-        : await processDiscoveryResponse(new URL(expectedIssuer), response);
-      active(operation);
-      const metadata = record(body);
-      // Signed metadata needs a host verifier; never use unverified JWT claims.
-      if (metadata.signed_metadata !== undefined) throw new AuthError("unsupported_binding");
-      if (expectedResources && metadata.resource !== expectedResources.get(url)) throw new AuthError("discovery_failed");
-      return metadata;
-    } catch (error) {
-      active(operation);
-      throw classifyAuthError(error, "discovery_failed");
+    const scheme = readToken();
+    if (!scheme) {
+      i++;
+      continue;
+    }
+
+    const params: Record<string, string> = {};
+
+    // Read auth-params belonging to this challenge until we hit the next scheme
+    // (a token NOT followed by '=') or end of string.
+    while (i < len) {
+      while (i < len && (header[i] === " " || header[i] === "\t")) i++;
+      if (i >= len) break;
+      if (header[i] === ",") {
+        i++;
+        while (i < len && (header[i] === " " || header[i] === "\t")) i++;
+        if (i >= len) break;
+      }
+
+      const saved = i;
+      const key = readToken();
+      if (!key) {
+        // Unexpected character, skip it
+        i++;
+        continue;
+      }
+      while (i < len && (header[i] === " " || header[i] === "\t")) i++;
+      if (header[i] !== "=") {
+        // This token is the start of the next auth-scheme; rewind and break.
+        i = saved;
+        break;
+      }
+      i++; // consume '='
+      while (i < len && (header[i] === " " || header[i] === "\t")) i++;
+      let value = "";
+      if (header[i] === '"') {
+        value = readQuoted();
+      } else {
+        const start = i;
+        while (i < len && header[i] !== "," && header[i] !== " " && header[i] !== "\t") {
+          i++;
+        }
+        value = header.slice(start, i);
+      }
+      params[key.toLowerCase()] = value;
+    }
+
+    if (scheme.toLowerCase() === "bearer") {
+      return {
+        scheme: "Bearer",
+        params,
+        ...(params.error !== undefined ? { error: params.error } : {}),
+        ...(params.error_description !== undefined
+          ? { errorDescription: params.error_description }
+          : {}),
+        ...(params.resource_metadata !== undefined
+          ? { resourceMetadata: params.resource_metadata }
+          : {}),
+        ...(params.scope !== undefined ? { scope: params.scope } : {}),
+      };
     }
   }
-  throw new AuthError("discovery_failed");
-}
 
-function resourceCovers(resource: string, endpoint: string): void {
-  const base = https(resource), target = https(endpoint);
-  if ((resource.includes("?") && resource !== endpoint) || base.origin !== target.origin ||
-      !(target.pathname === base.pathname || target.pathname.startsWith(base.pathname.replace(/\/$/, "") + "/"))) {
-    throw new AuthError("discovery_failed");
-  }
-}
-
-function validateClient(client: ClientConfig): void {
-  if (!client || typeof client.issuer !== "string" || typeof client.resource !== "string" ||
-      (client.clientId !== undefined && (typeof client.clientId !== "string" || !client.clientId.trim())) ||
-      !["authorization_code_pkce", "client_credentials"].includes(client.flow)) throw new AuthError("invalid_configuration");
-  const issuer = https(client.issuer);
-  https(client.resource);
-  if (issuer.search || client.issuer.includes("?")) throw new AuthError("invalid_configuration");
-  // Scope tokens, the ceiling and requirements are decided by `decide` (step 1).
-  if (!Array.isArray(client.scopes) || (client.allowedScopes !== undefined && !Array.isArray(client.allowedScopes)) ||
-      (client.requiredScopes !== undefined && !Array.isArray(client.requiredScopes))) {
-    throw new AuthError("invalid_configuration");
-  }
-  const document = client.clientMetadataDocument, policy = client.registration;
-  const text = (value: unknown) => typeof value === "string" && value.length > 0;
-  if ((document !== undefined && (!document || typeof document.url !== "string" || !Array.isArray(document.redirectUris) ||
-        !document.redirectUris.every(text))) ||
-      (policy !== undefined && (!policy || !text(policy.clientName) ||
-        [policy.softwareId, policy.softwareVersion, policy.initialAccessTokenRef].some(value => value !== undefined && !text(value)) ||
-        (policy.scopes !== undefined && (!Array.isArray(policy.scopes) ||
-          policy.scopes.some(scope => typeof scope !== "string" || !/^[\x21\x23-\x5B\x5D-\x7E]+$/.test(scope))))))) {
-    throw new AuthError("invalid_configuration");
-  }
+  return undefined;
 }
 
 /**
- * The local scope decision for a selected client, run before any authorization-server
- * I/O (and, with a known binding or preset, before any I/O at all). It throws `decide`'s
- * configuration, challenge-form and ceiling failures.
+ * Extract the `resource_metadata` URL from an HTTP response's `WWW-Authenticate`
+ * header (RFC 9728 §5.1).
  */
-export type ScopeGate = (client: ClientConfig, presetScopes: readonly string[] | undefined) => Promise<void>;
-
-/** With `cached`, performs no network I/O: only local client policy runs. */
-export async function resolveTarget(context: DeliveryAuthContext, options: ManagedOAuthOptions, operation: Operation, cached?: CachedBinding,
-  gate?: ScopeGate): Promise<ResolvedTarget> {
+export function extractResourceMetadataUrl(res: Response): URL | undefined {
+  const challenge = parseWWWAuthenticate(res.headers.get("WWW-Authenticate"));
+  if (!challenge?.resourceMetadata) return undefined;
   try {
-    return await discover(context, options, operation, cached, gate);
-  } catch (error) {
-    active(operation);
-    throw classifyAuthError(error, "discovery_failed");
+    return new URL(challenge.resourceMetadata);
+  } catch {
+    return undefined;
   }
 }
 
-async function discover(context: DeliveryAuthContext, options: ManagedOAuthOptions, operation: Operation, cached: CachedBinding | undefined,
-  gate: ScopeGate | undefined): Promise<ResolvedTarget> {
-  active(operation);
-  const binding = context.authentication;
-  if (binding !== undefined && binding.type !== "oauth") throw new AuthError("unsupported_binding");
-  const endpoint = https(context.url);
-  // An unparseable challenge has no usable hint; `decide` refuses it (step 2).
-  let advertised: string | undefined;
-  try { advertised = bearerParameters(context.challenge).get("resource_metadata"); } catch { advertised = undefined; }
-  if (advertised !== undefined && advertised === "") throw new AuthError("discovery_failed");
-  const path = endpoint.pathname === "/" ? "" : endpoint.pathname;
-  const query = endpoint.href.includes("?") ? endpoint.href.slice(endpoint.href.indexOf("?")) : "";
-  const specific = `${endpoint.origin}/.well-known/oauth-protected-resource${path}${query}`;
-  const root = `${endpoint.origin}/.well-known/oauth-protected-resource`;
-  // RFC 9728 section 3.3 binds the returned identifier to the discovery source.
-  const expected = advertised !== undefined
-    ? new Map([[advertised, context.url]])
-    : new Map([[specific, context.url], [root, endpoint.origin]]);
-  // A preset already fixes the principal; PRM must not override or gate it.
-  const protectedResource: Record<string, unknown> = binding
-    ? { resource: binding.resource, authorization_servers: [binding.issuer] }
-    : cached ? { resource: cached.resource, authorization_servers: [cached.issuer] }
-    : await metadataAt(advertised !== undefined ? [advertised] : [specific, root], options, operation, expected);
-  if (typeof protectedResource.resource !== "string") throw new AuthError("discovery_failed");
-  const resource = protectedResource.resource;
-  resourceCovers(resource, context.url);
-  const issuers = strings(protectedResource.authorization_servers);
-  if (issuers.length === 0) throw new AuthError("discovery_failed");
-  for (const value of issuers) {
-    const issuer = https(value);
-    if (issuer.search || value.includes("?")) throw new AuthError("discovery_failed");
-  }
-  if (protectedResource.bearer_methods_supported !== undefined &&
-      !strings(protectedResource.bearer_methods_supported).includes("header")) throw new AuthError("discovery_failed");
-  if (binding && (binding.resource !== resource || !issuers.includes(binding.issuer))) throw new AuthError("invalid_configuration");
-  let selected: ClientConfig;
-  try {
-    selected = await options.selectClient(Object.freeze(binding ? [binding.issuer] : [...issuers]), resource, context, operation);
-  } catch (error) {
-    active(operation);
-    const refusal = classifyAuthError(error, "credential_unavailable");
-    refusals.add(refusal);
-    throw refusal;
-  }
-  active(operation);
-  validateClient(selected);
-  // A pre-registered confidential client needs its secret; a registered one gets it from `secrets`.
-  if (selected.clientId !== undefined && (selected.flow === "client_credentials" || binding?.clientSecretRef !== undefined) &&
-      (typeof selected.clientSecret !== "string" || !selected.clientSecret)) throw new AuthError("credential_unavailable");
-  if (!issuers.includes(selected.issuer) || selected.resource !== resource) throw new AuthError("invalid_configuration");
-  if (binding && (selected.issuer !== binding.issuer || selected.resource !== binding.resource ||
-      selected.clientId !== binding.clientId || selected.flow !== binding.flow)) throw new AuthError("invalid_configuration");
-  // Snapshot host-owned configuration before subsequent asynchronous policy calls.
-  const client: ClientConfig = Object.freeze({ ...selected,
-    scopes: Object.freeze([...new Set(selected.scopes)]),
-    allowedScopes: Object.freeze([...new Set(selected.allowedScopes ?? selected.scopes)]),
-    requiredScopes: Object.freeze([...new Set(selected.requiredScopes ?? [])]),
-  });
-  await gate?.(client, binding?.scopes === undefined ? undefined : Object.freeze([...binding.scopes]));
-  active(operation);
-  const issuer = https(client.issuer);
-  // RFC 8414 section 3.1 removes a terminating slash for metadata lookup only.
-  const issuerPath = issuer.pathname.replace(/\/$/, "");
-  const metadata = cached?.metadata && cached.issuer === client.issuer ? cached.metadata as unknown as Record<string, unknown> : await metadataAt([
-    `${issuer.origin}/.well-known/oauth-authorization-server${issuerPath}`,
-    `${issuer.origin}/.well-known/openid-configuration${issuerPath}`,
-    `${issuer.origin}${issuerPath.replace(/\/$/, "")}/.well-known/openid-configuration`,
-  ], options, operation, undefined, client.issuer);
-  if (metadata.issuer !== client.issuer || typeof metadata.token_endpoint !== "string") throw new AuthError("discovery_failed");
-  if (metadata.protected_resources !== undefined &&
-      !strings(metadata.protected_resources).includes(client.resource)) throw new AuthError("discovery_failed");
-  https(metadata.token_endpoint);
-  if (metadata.authorization_endpoint !== undefined) {
-    if (typeof metadata.authorization_endpoint !== "string") throw new AuthError("discovery_failed");
-    https(metadata.authorization_endpoint);
-  }
-  if (client.flow === "client_credentials" &&
-      (metadata.grant_types_supported === undefined || !strings(metadata.grant_types_supported).includes("client_credentials"))) {
-    throw new AuthError("unsupported_binding");
-  }
-  if (client.flow === "authorization_code_pkce") {
-    if (typeof metadata.authorization_endpoint !== "string" ||
-        metadata.code_challenge_methods_supported === undefined ||
-        !strings(metadata.code_challenge_methods_supported).includes("S256") ||
-        (metadata.grant_types_supported !== undefined && !strings(metadata.grant_types_supported).includes("authorization_code"))) {
-      throw new AuthError("unsupported_binding");
+export interface DiscoverProtectedResourceOptions {
+  resourceMetadataUrl?: string | URL | undefined;
+  protocolVersion?: string | undefined;
+}
+
+/**
+ * Discover OAuth 2.0 Protected Resource Metadata (RFC 9728).
+ *
+ * If `opts.resourceMetadataUrl` is provided, fetches that URL directly.
+ * Otherwise tries the path-specific well-known URI first (when `serverUrl` has
+ * a non-root path), falling back to the origin-root well-known URI.
+ */
+export async function discoverOAuthProtectedResourceMetadata(
+  serverUrl: string | URL,
+  opts?: DiscoverProtectedResourceOptions,
+  fetchFn: FetchLike = fetch,
+): Promise<OAuthProtectedResourceMetadata> {
+  const urls: URL[] = [];
+  if (opts?.resourceMetadataUrl) {
+    urls.push(
+      typeof opts.resourceMetadataUrl === "string"
+        ? new URL(opts.resourceMetadataUrl)
+        : opts.resourceMetadataUrl,
+    );
+  } else {
+    const parsed = typeof serverUrl === "string" ? new URL(serverUrl) : serverUrl;
+    const pathname = parsed.pathname.replace(/\/$/, "");
+    if (pathname) {
+      urls.push(new URL(`/.well-known/oauth-protected-resource${pathname}`, parsed.origin));
     }
+    urls.push(new URL("/.well-known/oauth-protected-resource", parsed.origin));
   }
-  return { client, metadata: metadata as unknown as AuthorizationServer };
+
+  let lastStatus: number | undefined;
+  for (const url of urls) {
+    const response = await fetchFn(url, {
+      headers: { Accept: "application/json" },
+    });
+    if (!response.ok) {
+      lastStatus = response.status;
+      if (response.status >= 400 && response.status < 500) {
+        continue;
+      }
+      throw new Error(
+        `Failed to fetch protected resource metadata from ${url.href}: HTTP ${response.status}`,
+      );
+    }
+    const data: unknown = await response.json();
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      typeof (data as Record<string, unknown>).resource !== "string"
+    ) {
+      throw new Error(
+        `Invalid protected resource metadata returned from ${url.href}`,
+      );
+    }
+    const record = data as OAuthProtectedResourceMetadata;
+    if (
+      record.authorization_servers !== undefined &&
+      (!Array.isArray(record.authorization_servers) ||
+        !record.authorization_servers.every((s) => typeof s === "string"))
+    ) {
+      throw new Error(
+        `Invalid authorization_servers in protected resource metadata from ${url.href}`,
+      );
+    }
+    return record;
+  }
+
+  throw new Error(
+    `Protected resource metadata not found for ${String(serverUrl)}${lastStatus ? ` (HTTP ${lastStatus})` : ""}`,
+  );
+}
+
+export interface DiscoverAuthorizationServerOptions {
+  protocolVersion?: string;
+}
+
+/**
+ * Discover OAuth 2.0 Authorization Server Metadata using RFC 8414 and
+ * OpenID Connect Discovery 1.0 fallback order (MCP 2025-11-25):
+ *
+ * For issuers with a path (e.g. `https://auth.example.com/tenant`):
+ * 1. `/.well-known/oauth-authorization-server/tenant`
+ * 2. `/.well-known/openid-configuration/tenant`
+ * 3. `/tenant/.well-known/openid-configuration`
+ *
+ * For root issuers:
+ * 1. `/.well-known/oauth-authorization-server`
+ * 2. `/.well-known/openid-configuration`
+ *
+ * Returns `undefined` when none of the discovery endpoints exist (HTTP 4xx).
+ */
+export async function discoverAuthorizationServerMetadata(
+  issuerUrl: string | URL,
+  _opts?: DiscoverAuthorizationServerOptions,
+  fetchFn: FetchLike = fetch,
+): Promise<OAuthMetadata | undefined> {
+  const parsed = typeof issuerUrl === "string" ? new URL(issuerUrl) : issuerUrl;
+  const pathname = parsed.pathname.replace(/\/$/, "");
+
+  const candidates: URL[] = pathname
+    ? [
+        new URL(`/.well-known/oauth-authorization-server${pathname}`, parsed.origin),
+        new URL(`/.well-known/openid-configuration${pathname}`, parsed.origin),
+        new URL(`${pathname}/.well-known/openid-configuration`, parsed.origin),
+      ]
+    : [
+        new URL("/.well-known/oauth-authorization-server", parsed.origin),
+        new URL("/.well-known/openid-configuration", parsed.origin),
+      ];
+
+  for (const url of candidates) {
+    let response: Response;
+    try {
+      response = await fetchFn(url, {
+        headers: { Accept: "application/json" },
+      });
+    } catch {
+      continue;
+    }
+    if (!response.ok) {
+      if (response.status >= 400 && response.status < 500) {
+        continue;
+      }
+      throw new Error(
+        `Failed to fetch authorization server metadata from ${url.href}: HTTP ${response.status}`,
+      );
+    }
+    const data: unknown = await response.json();
+    if (
+      !data ||
+      typeof data !== "object" ||
+      Array.isArray(data) ||
+      typeof (data as Record<string, unknown>).issuer !== "string" ||
+      typeof (data as Record<string, unknown>).token_endpoint !== "string"
+    ) {
+      throw new Error(
+        `Invalid authorization server metadata returned from ${url.href}`,
+      );
+    }
+    return data as OAuthMetadata;
+  }
+
+  return undefined;
 }

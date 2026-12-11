@@ -180,10 +180,10 @@ async function exchange(plan, sub, name, snapshot) {
       capabilities: snapshot.boundary === "before"
         ? { contextCompactBefore: { intercept: { modifyInstructions: "replace", message: true, returnResult: true, deny: true } } }
         : { contextCompactAfter: { intercept: { modifySummary: "replace", message: true } } },
-      auth: auth({
+      auth: {
         resolveEnvironmentVariable: (name) =>
           name === "UPLOAD" ? credentials.uploadToken : credentials.token,
-      }),
+      },
     },
   );
   try {

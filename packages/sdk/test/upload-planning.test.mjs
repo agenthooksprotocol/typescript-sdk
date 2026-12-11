@@ -158,10 +158,10 @@ test('early denial does not turn an uncalled route upload failure into synthetic
 
 test('equal upload URLs still authenticate and cache receipts separately per backend', async t => {
   const authCalls = [], uploads = [], refs = [];
-  const auth = { credential(context) {
+  const auth = { resolveCredentialReference(_ref, context) {
     authCalls.push({ backend: context.backendId, purpose: context.purpose });
-    return context.purpose === 'upload' ? { type: 'bearer', token: context.backendId } : undefined;
-  }, challenge() { assert.fail('unexpected challenge'); } };
+    return context.purpose === 'upload' ? context.backendId : undefined;
+  } };
   const hooks = client(t, [0, 1].map(i => backend(i, [subscription({ upload: {
     ...subscription().upload, auth: { type: 'bearer', tokenRef: 'upload-token' },
   } })])), async (url, init) => {

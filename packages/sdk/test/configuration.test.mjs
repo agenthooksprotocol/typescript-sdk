@@ -5,7 +5,7 @@ import assert from "node:assert/strict";
 import { Readable, Writable } from "node:stream";
 import { createServer } from "node:http";
 import { once } from "node:events";
-import { Hooks, Attachment, auth } from "agenthooksprotocol/client";
+import { Hooks, Attachment, InMemoryOAuthClientProvider } from "agenthooksprotocol/client";
 import { createHash } from "node:crypto";
 import { hooks } from "agenthooksprotocol/server";
 import { serveStdio } from "agenthooksprotocol/server/stdio";
@@ -273,10 +273,10 @@ for (const [kind, binding] of [
       const message = JSON.parse(init.body);
       return Response.json({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "draft",
         configuration: { subscriptions: [{ ...selected(), upload: upload(binding) }] } } });
-    }), auth: auth({
+    }), auth: {
       resolveEnvironmentVariable(name) { resolved.push(name); throw Error("must not resolve environment"); },
       resolveCredentialReference(name) { resolved.push(name); throw Error("must not resolve reference"); },
-    }) });
+    } });
     try {
       await client.initialized;
       assert.equal(client.subscribes(events.toolBefore), false);
@@ -352,23 +352,6 @@ test("wildcard helpers remain selectors rather than actual runtime events", asyn
   } finally { await client.close(); }
 });
 
-test("configuration-auth-diagnostic: an auth failure during discovery carries the login hint", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  const cfg = registration();
-  cfg.hooks = [{ id: "test.login", transport: { type: "http", url: "https://backend.test/login" },
-    authentication: { type: "oauth", issuer: "https://issuer.test", resource: "https://backend.test", clientId: "c",
-      flow: "authorization_code_pkce", scopes: ["read"] } }];
-  let sent = 0;
-  const provider = { credential() { throw new AuthError("interaction_required", ["read"]); }, challenge() {} };
-  const client = new Hooks(cfg, { ...options(async () => { sent++; return new Response(null, { status: 500 }); }), auth: provider });
-  try {
-    await client.initialized;
-    assert.equal(sent, 0);
-    assert.deepEqual(client.initializationDiagnostics, [{ backendId: "test.login", code: "configuration_unavailable",
-      authError: "interaction_required", recovery: "login", requiredScopes: ["read"] }]);
-  } finally { await client.close(); }
-});
-
 // Skipped-backend diagnostics and re-attempts (server-driven configuration, "Skipped backends").
 const sleep = ms => new Promise(resolve => setTimeout(resolve, ms));
 /** Dispatch one event, then let a background re-attempt it started settle. */
@@ -376,157 +359,89 @@ const admit = async (client, extra = {}) => { const result = await client.toolBe
 const advertisement = message => Response.json({ jsonrpc: "2.0", id: message.id,
   result: { protocolVersion: "draft", configuration: configuration() } });
 const accepted = message => Response.json({ jsonrpc: "2.0", id: message.id, result: { protocolVersion: "draft", effects: [] } });
-/** A host provider that notifies prepares, as managedOAuth's provider does. */
-function preparedProvider(credential = () => undefined) {
-  const listeners = new Set();
-  return {
-    provider: { credential, challenge() {}, onPrepared(listener) { listeners.add(listener); return () => listeners.delete(listener); } },
-    prepare: endpoint => { for (const listener of listeners) listener(endpoint); },
-    listeners,
-  };
-}
-const endpoint = (backendId = "test.backend", url = "https://backend.test/hooks", purpose = "event") => ({ backendId, purpose, url });
+function plainDiagnostics(client) { return JSON.parse(JSON.stringify(client.initializationDiagnostics)); }
 
-test("[configuration-401-diagnostic-carries-auth-code] a 401 discovery with no usable grant reports the safe auth code", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  let challenged = 0;
-  const provider = { credential() { return undefined; },
-    challenge() { challenged++; throw new AuthError("interaction_required"); } };
-  const client = new Hooks(registration(), { ...options(async () => new Response("secret-body access-secret", {
-    status: 401, headers: { "www-authenticate": 'Bearer resource_metadata="https://backend.test/.well-known/oauth-protected-resource"' } })),
-  auth: provider });
+test("a 401 discovery with interactive OAuth reports configuration_unavailable without leaking secrets", async () => {
+  let redirected = 0;
+  const provider = new InMemoryOAuthClientProvider({
+    redirectUrl: "http://127.0.0.1:8080/callback",
+    clientMetadata: { redirect_uris: ["http://127.0.0.1:8080/callback"] },
+    clientInformation: { client_id: "c" },
+    onRedirect() { redirected++; },
+  });
+  const client = new Hooks(registration(), {
+    ...options(async (url) => {
+      const target = String(url);
+      if (target.includes("oauth-protected-resource")) {
+        return Response.json({ resource: "https://backend.test/hooks", authorization_servers: ["https://auth.test"] });
+      }
+      if (target.includes("oauth-authorization-server")) {
+        return Response.json({
+          issuer: "https://auth.test",
+          authorization_endpoint: "https://auth.test/authorize",
+          token_endpoint: "https://auth.test/token",
+          code_challenge_methods_supported: ["S256"],
+        });
+      }
+      return new Response("secret-body access-secret", {
+        status: 401,
+        headers: { "www-authenticate": 'Bearer resource_metadata="https://backend.test/.well-known/oauth-protected-resource"' },
+      });
+    }),
+    authProvider: provider,
+  });
   try {
     await client.initialized;
-    assert.equal(challenged, 1);
-    assert.deepEqual(plainDiagnostics(client), [{ backendId: "test.backend", code: "configuration_unavailable",
-      authError: "interaction_required", recovery: "login" }]);
+    assert.equal(redirected, 1);
+    assert.deepEqual(plainDiagnostics(client), [{ backendId: "test.backend", code: "configuration_unavailable" }]);
     assert.doesNotMatch(JSON.stringify(client.initializationDiagnostics), /secret|Bearer|backend\.test/);
   } finally { await client.close(); }
   // Cancellation propagates and emits no skip diagnostic.
   let start;
   const started = new Promise(resolve => { start = resolve; });
-  const cancelled = new Hooks(registration(), { ...options(async (_url, init) => {
-    start();
-    return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
-  }), auth: provider });
+  const cancelled = new Hooks(registration(), {
+    ...options(async (_url, init) => {
+      start();
+      return new Promise((_resolve, reject) => init.signal.addEventListener("abort", () => reject(init.signal.reason)));
+    }),
+    authProvider: provider,
+  });
   await started;
   await cancelled.close();
   await assert.rejects(cancelled.initialized);
   assert.deepEqual(cancelled.initializationDiagnostics, []);
 });
-function plainDiagnostics(client) { return JSON.parse(JSON.stringify(client.initializationDiagnostics)); }
-
-test("[configuration-unavailable-retried-after-prepare] a host prepare re-attempts at the next admission without backoff", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  let authorized = false, discoveries = 0;
-  const called = [];
-  const host = preparedProvider(() => {
-    if (!authorized) throw new AuthError("interaction_required");
-    return { type: "bearer", token: "prepared" };
-  });
-  const provider = auth.compose({ oauth: host.provider });
-  const cfg = registration();
-  cfg.hooks[0].authentication = { type: "oauth", issuer: "https://issuer.test", resource: "https://backend.test",
-    clientId: "c", flow: "authorization_code_pkce", scopes: ["read"] };
-  const client = new Hooks(cfg, { ...options(async (_url, init) => {
-    const message = JSON.parse(init.body);
-    assert.equal(new Headers(init.headers).get("authorization"), "Bearer prepared");
-    if (message.method === "hooks/configuration") { discoveries++; return advertisement(message); }
-    called.push(message.params.event.id);
-    return accepted(message);
-  }), auth: provider });
-  try {
-    await client.initialized;
-    assert.equal(client.initializationDiagnostics[0].recovery, "login");
-    await admit(client);
-    assert.equal(discoveries, 0);
-    // A prepare for another backend, purpose or URL does not make this one eligible.
-    authorized = true;
-    host.prepare(endpoint("test.other"));
-    host.prepare(endpoint("test.backend", "https://backend.test/hooks", "upload"));
-    host.prepare(endpoint("test.backend", "https://backend.test/other"));
-    await admit(client);
-    assert.equal(discoveries, 0);
-    host.prepare(endpoint());
-    await admit(client, { callId: "after-prepare" });
-    assert.equal(discoveries, 1);
-    assert.equal(called.length, 0, "the admitting event uses the routes current at its admission");
-    assert.equal(client.intercepts(events.toolBefore), true);
-    // Installed once: later admissions neither rediscover nor duplicate routes.
-    await admit(client);
-    await admit(client);
-    assert.equal(discoveries, 1);
-    assert.equal(called.length, 2);
-  } finally { await client.close(); }
-  assert.equal(host.listeners.size, 0, "close unsubscribes from prepare notifications");
-});
 
 test("[configuration-unavailable-backoff] an unavailable backend is re-attempted only after its doubling, capped backoff", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  for (const cause of ["status", "retry-auth"]) {
-    const attempts = [];
-    let delivered = 0;
-    let failures = 0;
-    const credential = () => {
-      if (cause === "retry-auth" && failures < 3) { failures++; attempts.push(Date.now()); throw new AuthError("provider_failed"); }
-    };
-    const client = new Hooks(registration(), { ...options(async (_url, init) => {
-      const message = JSON.parse(init.body);
-      if (message.method !== "hooks/configuration") { delivered++; return accepted(message); }
-      attempts.push(Date.now());
-      return cause === "status" && attempts.length < 4 ? new Response(null, { status: 503 }) : advertisement(message);
-    }), auth: { credential, challenge() {} }, configurationRetry: { initialDelayMs: 60, maxDelayMs: 120 } });
-    try {
-      await client.initialized;
-      assert.equal(attempts.length, 1);
-      const expected = cause === "status" ? {} : { authError: "provider_failed", recovery: "retry" };
-      const { backendId: _id, code: _code, ...authFields } = plainDiagnostics(client)[0];
-      assert.deepEqual(authFields, expected);
+  const attempts = [];
+  let delivered = 0;
+  const client = new Hooks(registration(), { ...options(async (_url, init) => {
+    const message = JSON.parse(init.body);
+    if (message.method !== "hooks/configuration") { delivered++; return accepted(message); }
+    attempts.push(Date.now());
+    return attempts.length < 4 ? new Response(null, { status: 503 }) : advertisement(message);
+  }), configurationRetry: { initialDelayMs: 60, maxDelayMs: 120 } });
+  try {
+    await client.initialized;
+    assert.equal(attempts.length, 1);
+    assert.deepEqual(plainDiagnostics(client), [{ backendId: "test.backend", code: "configuration_unavailable" }]);
+    await admit(client);
+    assert.equal(attempts.length, 1, "no re-attempt before the first backoff ends");
+    // Delays 60, 120, then capped at 120: each due admission makes one attempt.
+    for (const [wait, count] of [[80, 2], [60, 2], [80, 3], [60, 3], [80, 4]]) {
+      await sleep(wait - 25);
       await admit(client);
-      assert.equal(attempts.length, 1, "no re-attempt before the first backoff ends");
-      // Delays 60, 120, then capped at 120: each due admission makes one attempt.
-      for (const [wait, count] of [[80, 2], [60, 2], [80, 3], [60, 3], [80, 4]]) {
-        await sleep(wait - 25);
-        await admit(client);
-        assert.equal(attempts.length, count, `after waiting ${wait} ms`);
-      }
-      assert.ok(attempts[2] - attempts[1] >= 120 && attempts[3] - attempts[2] >= 120);
-      assert.equal(delivered, 0, "the admitting event used the routes current at its admission");
-      await client.toolBefore(input);
-      assert.equal(delivered, 1);
-      assert.equal(client.initializationDiagnostics.length, 3);
-      assert.ok(client.initializationDiagnostics.every(diagnostic => diagnostic.code === "configuration_unavailable"));
-    } finally { await client.close(); }
-  }
+      assert.equal(attempts.length, count, `after waiting ${wait} ms`);
+    }
+    assert.ok(attempts[2] - attempts[1] >= 120 && attempts[3] - attempts[2] >= 120);
+    assert.equal(delivered, 0, "the admitting event used the routes current at its admission");
+    await client.toolBefore(input);
+    assert.equal(delivered, 1);
+    assert.equal(client.initializationDiagnostics.length, 3);
+    assert.ok(client.initializationDiagnostics.every(diagnostic => diagnostic.code === "configuration_unavailable"));
+  } finally { await client.close(); }
   await assert.rejects(new Hooks(registration(), { ...options(), configurationRetry: { initialDelayMs: 10, maxDelayMs: 5 } }).initialized,
     error => error.issues?.[0].path === "configurationRetry");
-});
-
-test("[configuration-auth-failure-not-retried-on-backoff] login, configure and none recoveries wait for a host prepare", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  for (const [code, recovery] of [["interaction_required", "login"], ["credential_unavailable", "configure"], ["access_denied", "none"]]) {
-    let attempts = 0, authorized = false;
-    const host = preparedProvider(() => {
-      attempts++;
-      if (!authorized) throw new AuthError(code);
-    });
-    const client = new Hooks(registration(), { ...options(async (_url, init) => advertisement(JSON.parse(init.body))),
-      auth: host.provider, configurationRetry: { initialDelayMs: 5, maxDelayMs: 5 } });
-    try {
-      await client.initialized;
-      assert.deepEqual(plainDiagnostics(client), [{ backendId: "test.backend", code: "configuration_unavailable", authError: code, recovery }]);
-      await sleep(30);
-      await admit(client);
-      await sleep(30);
-      await admit(client);
-      assert.equal(attempts, 1, `${recovery} is not re-attempted on backoff`);
-      assert.equal(client.intercepts(events.toolBefore), false);
-      authorized = true;
-      host.prepare(endpoint());
-      await admit(client);
-      assert.equal(client.intercepts(events.toolBefore), true);
-    } finally { await client.close(); }
-  }
 });
 
 test("[configuration-invalid-not-retried] invalid, inapplicable and local-secret skips are never re-attempted", async () => {
@@ -539,16 +454,14 @@ test("[configuration-invalid-not-retried] invalid, inapplicable and local-secret
   };
   for (const [code, respond] of Object.entries(cases)) {
     let discoveries = 0;
-    const host = preparedProvider();
     const client = new Hooks(registration(), { ...options(async (_url, init) => {
       const message = JSON.parse(init.body);
       if (message.method === "hooks/configuration") discoveries++;
       return respond(message);
-    }), auth: host.provider, configurationRetry: { initialDelayMs: 5, maxDelayMs: 5 } });
+    }), configurationRetry: { initialDelayMs: 5, maxDelayMs: 5 } });
     try {
       await client.initialized;
       assert.deepEqual(plainDiagnostics(client), [{ backendId: "test.backend", code }]);
-      host.prepare(endpoint());
       await sleep(30);
       await admit(client);
       await admit(client);
@@ -609,46 +522,6 @@ test("[configuration-retry-atomic-routes] a retry installs complete routes in on
   } finally { await client.close(); }
 });
 
-test("a host prepare that arrives during an attempt is not lost", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  for (const phase of ["initialization", "re-attempt"]) {
-    let attempts = 0, authorized = false, entered, release;
-    const host = preparedProvider(async () => {
-      attempts++;
-      if (authorized) return undefined;
-      if ((phase === "initialization" && attempts === 1) || (phase === "re-attempt" && attempts === 2)) {
-        entered(); await new Promise(resolve => { release = resolve; });
-      }
-      throw new AuthError("interaction_required");
-    });
-    let started = new Promise(resolve => { entered = resolve; });
-    const client = new Hooks(registration(), { ...options(async (_url, init) => advertisement(JSON.parse(init.body))), auth: host.provider });
-    try {
-      if (phase === "re-attempt") {
-        await client.initialized;
-        host.prepare(endpoint());
-        const admitting = client.toolBefore(input);
-        await started;
-        host.prepare(endpoint());
-        release();
-        await admitting;
-        await sleep(25);
-        assert.equal(attempts, 2);
-      } else {
-        await started;
-        host.prepare(endpoint());
-        release();
-        await client.initialized;
-        assert.equal(attempts, 1);
-      }
-      // The attempt still failed, but the prepare made during it keeps the backend eligible.
-      authorized = true;
-      await admit(client);
-      assert.equal(client.intercepts(events.toolBefore), true, phase);
-    } finally { await client.close(); }
-  }
-});
-
 test("closing during discovery closes transports of backends that were discovered but not installed", () => {
   // A child process reports and exits explicitly, so a leaked stdio backend fails
   // the assertion instead of keeping the test process alive.
@@ -660,43 +533,6 @@ test("closing during discovery closes transports of backends that were discovere
     assert.ok(report.spawned >= 1, phase);
     assert.equal(report.leaked, 0, `${phase}: every spawned backend is closed`);
   }
-});
-
-test("prepare matching compares normalized endpoint URLs", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  let authorized = false;
-  const host = preparedProvider(() => { if (!authorized) throw new AuthError("interaction_required"); });
-  const client = new Hooks(registration(), { ...options(async (_url, init) => advertisement(JSON.parse(init.body))), auth: host.provider });
-  try {
-    await client.initialized;
-    authorized = true;
-    host.prepare(endpoint("test.backend", "https://BACKEND.test:443/hooks"));
-    await admit(client);
-    assert.equal(client.intercepts(events.toolBefore), true);
-  } finally { await client.close(); }
-});
-
-test("Hooks subscribes to prepare notifications only while a backend is unavailable", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
-  const explicit = preparedProvider();
-  const fixed = new Hooks(registration(configuration().subscriptions), { ...options(), auth: explicit.provider });
-  await fixed.initialized;
-  assert.equal(explicit.listeners.size, 0, "explicit subscriptions never subscribe");
-  const healthy = preparedProvider();
-  const discovered = new Hooks(registration(), { ...options(async (_url, init) => advertisement(JSON.parse(init.body))), auth: healthy.provider });
-  await discovered.initialized;
-  assert.equal(healthy.listeners.size, 0, "successful discovery releases the subscription");
-  let authorized = false;
-  const host = preparedProvider(() => { if (!authorized) throw new AuthError("interaction_required"); });
-  const client = new Hooks(registration(), { ...options(async (_url, init) => advertisement(JSON.parse(init.body))), auth: host.provider });
-  try {
-    await client.initialized;
-    assert.equal(host.listeners.size, 1, "an unavailable backend keeps one subscription");
-    authorized = true;
-    host.prepare(endpoint());
-    await admit(client);
-    assert.equal(host.listeners.size, 0, "recovery releases the subscription");
-  } finally { await Promise.all([client.close(), fixed.close(), discovered.close()]); }
 });
 
 test("stored skip diagnostics keep only the latest 10 per backend", async () => {
@@ -765,13 +601,11 @@ for (const lifecycle of ["persistent", "per_event"]) {
 }
 
 test("HTTP discovery maps non-200 statuses to unavailable and 200 malformed or method-not-found to invalid", async () => {
-  const { AuthError } = await import("agenthooksprotocol/client");
   const cases = [
     ["500", () => new Response(null, { status: 500 }), {}, { code: "configuration_unavailable" }],
     ["202", () => new Response(null, { status: 202 }), {}, { code: "configuration_unavailable" }],
     ["403", () => new Response(null, { status: 403, headers: { "www-authenticate": 'Bearer error="insufficient_scope", scope="admin"' } }),
-      { auth: { credential() { return undefined; }, challenge() { throw new AuthError("access_denied"); } } },
-      { code: "configuration_unavailable", authError: "access_denied", recovery: "none" }],
+      {}, { code: "configuration_unavailable" }],
     ["200 non-JSON", () => new Response("not json", { status: 200, headers: { "content-type": "application/json" } }), {}, { code: "configuration_invalid" }],
     ["200 text/plain", () => new Response("{}", { status: 200, headers: { "content-type": "text/plain" } }), {}, { code: "configuration_invalid" }],
     ["200 method-not-found", message => Response.json({ jsonrpc: "2.0", id: message.id, error: { code: -32601, message: "Method not found" } }), {}, { code: "configuration_invalid" }],

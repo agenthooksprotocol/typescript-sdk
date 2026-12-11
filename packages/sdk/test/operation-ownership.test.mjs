@@ -127,12 +127,11 @@ for (const timeout of [false, true])
       providerSignal;
     const hooks = client({
       auth: {
-        credential(context) {
+        bearerToken(context) {
           providerSignal = context.signal;
           entered.resolve();
           return new Promise(() => {});
         },
-        challenge() {},
       },
       fetch: async () => {
         sent++;
@@ -174,10 +173,9 @@ test("close cancels owned observation I/O without closing shared providers", asy
       },
     ],
     auth: {
-      credential() {
+      bearerToken() {
         return undefined;
       },
-      challenge() {},
       close() {
         providerClosed = true;
       },

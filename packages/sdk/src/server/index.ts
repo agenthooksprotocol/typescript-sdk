@@ -19,6 +19,18 @@ export { effectNames, supports } from "../draft/public.js";
 export type { EffectName } from "../draft/types.js";
 
 export { effect } from "./effect.js";
+export {
+  getOAuthProtectedResourceMetadataUrl,
+  formatWWWAuthenticate,
+  protectedResourceMetadataHandler,
+  requireBearerAuth,
+} from "./auth.js";
+export type {
+  AuthInfo,
+  OAuthTokenVerifier,
+  WWWAuthenticateParams,
+  RequireBearerAuthOptions,
+} from "./auth.js";
 
 // Shared declarations for explicit client configuration and backend defaults.
 export { content, duration, events, subscription } from "../draft/public.js";

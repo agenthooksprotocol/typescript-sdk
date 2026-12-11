@@ -1,6 +1,9 @@
 // @ts-check
 import { sdkClient } from "./common.mjs";
-const { Hooks, auth: sdkAuth, BackendTransport, capabilityCount } = sdkClient;
+const { Hooks, BackendTransport, capabilityCount, resolveBearerToken } = sdkClient;
+import { createRequire } from "node:module";
+const _require = createRequire(new URL("../packages/sdk/package.json", import.meta.url));
+const { fetchToken } = await import(_require.resolve("agenthooksprotocol/oauth"));
 import { createHmac, timingSafeEqual } from "node:crypto";
 import { Readable } from "node:stream";
 import { readFileSync } from "node:fs";
@@ -125,66 +128,86 @@ export function authorize(req, auth) {
     return false;
   }
 }
-/** Compose fixture credential sources with public SDK authentication defaults. */
+/** Compose fixture credential sources as ClientAuthOptions for Hooks. */
 export function fixtureAuth(config) {
-  return sdkAuth({
-    async authenticate(context, options) {
+  let cachedOAuthToken;
+  return {
+    async bearerToken(context) {
       // Upload bindings never inherit event bearer/workload/OAuth credentials,
       // including an explicitly anonymous upload at the same destination.
-      if (context.purpose === "upload")
-        return sdkAuth.authenticate(context, options);
+      if (context.purpose === "upload") return undefined;
       if (config.mode === "none" || config.mode === "mtls") return undefined;
       if (config.mode === "oauth") {
-        const origin = new URL(config.tokenEndpoint).origin;
-        return sdkAuth.clientCredentials(
-          context,
-          {
-            client: {
-              issuer: origin,
-              resource: config.audience ?? "urn:ahp:interop:local-server",
-              clientId: config.clientId,
-              clientSecretRef: "fixture-secret",
-              flow: "client_credentials",
-            },
-            metadata: {
-              issuer: origin,
-              token_endpoint: config.tokenEndpoint,
-              grant_types_supported: ["client_credentials"],
-              token_endpoint_auth_methods_supported: ["client_secret_post"],
-            },
-            parameters: new URLSearchParams({
-              audience: config.audience ?? "urn:ahp:interop:local-server",
-            }),
-          },
-          { ...options, allowedLoopbackOrigins: [origin] },
-        );
+        cachedOAuthToken ??= await accessToken(config);
+        return cachedOAuthToken;
       }
-      if (config.mode === "workload") return { token: config.assertion };
-      return sdkAuth.authenticate(
-        {
-          ...context,
-          authentication: { type: "bearer", tokenRef: "fixture-token" },
-        },
-        options,
-      );
+      if (config.mode === "workload") return config.assertion;
+      if (config.mode === "bearer") return config.token;
+      return undefined;
+    },
+    resolveEnvironmentVariable(name, context) {
+      if (context?.purpose !== "upload" && name === "AHP_INTEROP_TOKEN") {
+        return config.token;
+      }
+      return process.env[name];
     },
     resolveCredentialReference(name, context) {
       if (context?.purpose !== "upload") {
         if (name === "fixture-secret") return config.clientSecret;
         if (name === "fixture-token") return config.token;
       }
-      return sdkAuth.resolveCredentialReference(name, context);
+      return undefined;
     },
-  });
+  };
 }
+
+/** Resolve a bearer token for a direct non-Hooks fixture request (e.g. GET /capabilities). */
+export async function resolveFixtureToken(authOptions, context) {
+  if (context.authentication) {
+    return await resolveBearerToken(context.authentication, authOptions, context);
+  }
+  if (typeof authOptions.bearerToken === "function") {
+    return await authOptions.bearerToken(context);
+  }
+  return authOptions.bearerToken;
+}
+
 export async function accessToken(config) {
-  const provider = fixtureAuth(config);
-  return (
-    await provider.authenticate({
-      url: config.tokenEndpoint ?? "https://fixture.invalid",
-      signal: AbortSignal.timeout(10000),
-    })
-  )?.token;
+  if (config.mode === "oauth") {
+    const origin = new URL(config.tokenEndpoint).origin;
+    const params = new URLSearchParams({
+      grant_type: "client_credentials",
+      audience: config.audience ?? "urn:ahp:interop:local-server",
+    });
+    const tokens = await fetchToken(origin, {
+      metadata: {
+        issuer: origin,
+        authorization_endpoint: origin + "/authorize",
+        token_endpoint: config.tokenEndpoint,
+        grant_types_supported: ["client_credentials"],
+        token_endpoint_auth_methods_supported: ["client_secret_post"],
+      },
+      clientInformation: {
+        client_id: config.clientId,
+        client_secret: config.clientSecret,
+      },
+      params,
+      resource: config.audience ?? "urn:ahp:interop:local-server",
+      fetchFn: (url, init) =>
+        fetch(url, {
+          ...init,
+          redirect: "error",
+          signal: AbortSignal.timeout(10000),
+        }),
+    });
+    return tokens.access_token;
+  }
+  const authOptions = fixtureAuth(config);
+  return await resolveFixtureToken(authOptions, {
+    url: config.tokenEndpoint ?? "https://fixture.invalid",
+    purpose: "event",
+    signal: AbortSignal.timeout(10000),
+  });
 }
 /** Raw status/duplicate-header/legacy mTLS probes and non-protocol fixture routes. */
 export function sendStatus(endpoint, path, payload, auth, token) {
@@ -295,7 +318,7 @@ export async function send(endpoint, path, payload, config, token) {
         capabilities: securityHostCapabilities(payload),
         fetch: fixtureFetch(config, new URL(path, endpoint).href),
         auth: token
-          ? sdkAuth({ authenticate: async () => ({ token }) })
+          ? { bearerToken: token }
           : fixtureAuth(config),
       },
     );
@@ -325,12 +348,12 @@ export async function send(endpoint, path, payload, config, token) {
         subscriptions: [],
       },
       async (target, init) => {
-        const credential = token
-          ? { token }
-          : await provider.authenticate({ url: target });
+        const bearer = token
+          ? token
+          : await resolveFixtureToken(provider, { url: target, purpose: "event" });
         const headers = new Headers(init.headers);
-        if (credential)
-          headers.set("authorization", `Bearer ${credential.token}`);
+        if (bearer)
+          headers.set("authorization", `Bearer ${bearer}`);
         return network(target, { ...init, headers });
       },
     );

@@ -154,7 +154,7 @@ import {
   type EventInput,
   type ToolBeforeInput,
   type DeliveryDiagnosticCode,
-  type DeliveryAuthProvider,
+  type OAuthClientProvider,
 } from "agenthooksprotocol/client";
 const generatedFacts: ToolBeforeInput = {
   callId: "call",
@@ -191,22 +191,17 @@ void hooks.toolBefore({
 });
 // @ts-expect-error A replacement payload is required.
 void effects.modify_input_effect("replace");
-const credentialProvider: DeliveryAuthProvider = {
-  credential(context) {
-    return context.authentication
-      ? { type: "bearer", token: "host-selected", attempt: { version: 1 } }
-      : undefined;
-  },
-  challenge(context) {
-    void [
-      context.backendId,
-      context.purpose,
-      context.response,
-      context.credential?.attempt,
-    ];
-  },
+const oauthProvider: OAuthClientProvider = {
+  redirectUrl: "http://127.0.0.1:8080/callback",
+  clientMetadata: { redirect_uris: ["http://127.0.0.1:8080/callback"] },
+  clientInformation: () => ({ client_id: "client-1" }),
+  tokens: () => ({ access_token: "token", token_type: "Bearer" }),
+  saveTokens: () => {},
+  redirectToAuthorization: () => {},
+  saveCodeVerifier: () => {},
+  codeVerifier: () => "verifier",
 };
-void credentialProvider;
+void oauthProvider;
 function inspectErgonomicResult(result: BoundaryResult<"tool.before">) {
   const accepted: unknown = result.event.tool.input;
   const permission: string = result.state.permission;

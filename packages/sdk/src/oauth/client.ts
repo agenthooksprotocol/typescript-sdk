@@ -1,0 +1,646 @@
+/**
+ * Core MCP-aligned OAuth 2.1 client functions:
+ * - `auth()` full orchestrator (PRM -> AS discovery -> CIMD/DCR -> PKCE/refresh/client_credentials)
+ * - `registerClient()` (RFC 7591 Dynamic Client Registration)
+ * - `startAuthorization()` (PKCE S256 + RFC 8707 `resource` + loopback redirects)
+ * - `exchangeAuthorization()` (authorization_code token exchange)
+ * - `refreshAuthorization()` (refresh_token exchange)
+ */
+
+import {
+  discoverAuthorizationServerMetadata,
+  discoverOAuthProtectedResourceMetadata,
+} from "./discovery.js";
+import { generatePKCEChallenge } from "./pkce.js";
+import {
+  OAuthError,
+  type AuthResult,
+  type FetchLike,
+  type OAuthClientInformation,
+  type OAuthClientInformationFull,
+  type OAuthClientMetadata,
+  type OAuthClientProvider,
+  type OAuthMetadata,
+  type OAuthProtectedResourceMetadata,
+  type OAuthTokens,
+} from "./types.js";
+
+const DANGEROUS_SCHEMES = new Set(["javascript:", "data:", "vbscript:"]);
+const LOOPBACK_HOSTS = new Set(["localhost", "127.0.0.1", "[::1]", "::1"]);
+
+function validateRedirectUrl(redirectUrl: string | URL): URL {
+  const parsed =
+    typeof redirectUrl === "string" ? new URL(redirectUrl) : redirectUrl;
+  if (DANGEROUS_SCHEMES.has(parsed.protocol)) {
+    throw new Error(`Unsafe redirect URL scheme: ${parsed.protocol}`);
+  }
+  if (parsed.protocol === "http:") {
+    const host = parsed.hostname.toLowerCase();
+    if (!LOOPBACK_HOSTS.has(host)) {
+      throw new Error(
+        `HTTP redirect URL must use a loopback host (localhost, 127.0.0.1, or [::1]), got ${parsed.hostname}`,
+      );
+    }
+  }
+  return parsed;
+}
+
+function canonicalResourceUrl(serverUrl: string | URL): URL {
+  const parsed =
+    typeof serverUrl === "string" ? new URL(serverUrl) : new URL(serverUrl.href);
+  parsed.hash = "";
+  return parsed;
+}
+
+function isValidClientMetadataUrl(url: string): boolean {
+  try {
+    const parsed = new URL(url);
+    return parsed.protocol === "https:" && parsed.pathname !== "/" && parsed.pathname.length > 1;
+  } catch {
+    return false;
+  }
+}
+
+async function parseErrorResponse(response: Response): Promise<OAuthError> {
+  let body: unknown;
+  try {
+    body = await response.json();
+  } catch {
+    return new OAuthError(
+      "server_error",
+      `OAuth request failed with HTTP ${response.status}`,
+    );
+  }
+  if (body && typeof body === "object" && !Array.isArray(body)) {
+    const record = body as Record<string, unknown>;
+    if (typeof record.error === "string") {
+      return new OAuthError(
+        record.error,
+        typeof record.error_description === "string"
+          ? record.error_description
+          : undefined,
+        typeof record.error_uri === "string" ? record.error_uri : undefined,
+      );
+    }
+  }
+  return new OAuthError(
+    "server_error",
+    `OAuth request failed with HTTP ${response.status}`,
+  );
+}
+
+function parseTokens(data: unknown): OAuthTokens {
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    typeof (data as Record<string, unknown>).access_token !== "string" ||
+    !(data as Record<string, unknown>).access_token ||
+    typeof (data as Record<string, unknown>).token_type !== "string"
+  ) {
+    throw new OAuthError(
+      "invalid_response",
+      "Token response missing required access_token or token_type",
+    );
+  }
+  return data as OAuthTokens;
+}
+
+async function applyClientAuthentication(
+  headers: Headers,
+  params: URLSearchParams,
+  tokenEndpoint: URL,
+  clientInformation: OAuthClientInformation,
+  metadata?: OAuthMetadata,
+  addClientAuthentication?: OAuthClientProvider["addClientAuthentication"],
+): Promise<void> {
+  if (addClientAuthentication) {
+    await addClientAuthentication(headers, params, tokenEndpoint, metadata);
+    return;
+  }
+
+  const supported = metadata?.token_endpoint_auth_methods_supported;
+  if (clientInformation.client_secret) {
+    const useBasic =
+      !supported || supported.includes("client_secret_basic");
+    if (useBasic) {
+      const credentials = `${encodeURIComponent(clientInformation.client_id)}:${encodeURIComponent(clientInformation.client_secret)}`;
+      headers.set("Authorization", `Basic ${btoa(credentials)}`);
+    } else {
+      params.set("client_id", clientInformation.client_id);
+      params.set("client_secret", clientInformation.client_secret);
+    }
+  } else {
+    params.set("client_id", clientInformation.client_id);
+  }
+}
+
+export interface RegisterClientOptions {
+  metadata?: OAuthMetadata | undefined;
+  clientMetadata: OAuthClientMetadata;
+  fetchFn?: FetchLike | undefined;
+}
+
+/**
+ * Dynamically register an OAuth client (RFC 7591).
+ */
+export async function registerClient(
+  issuerUrl: string | URL,
+  { metadata, clientMetadata, fetchFn = fetch }: RegisterClientOptions,
+): Promise<OAuthClientInformationFull> {
+  const endpoint = metadata?.registration_endpoint
+    ? new URL(metadata.registration_endpoint)
+    : new URL("/register", issuerUrl);
+
+  const payload: Record<string, unknown> = { ...clientMetadata };
+  if (clientMetadata.redirect_uris) {
+    payload.redirect_uris = clientMetadata.redirect_uris.map((u) => String(u));
+  }
+
+  const response = await fetchFn(endpoint, {
+    method: "POST",
+    headers: {
+      "Content-Type": "application/json",
+      Accept: "application/json",
+    },
+    body: JSON.stringify(payload),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  const data: unknown = await response.json();
+  if (
+    !data ||
+    typeof data !== "object" ||
+    Array.isArray(data) ||
+    typeof (data as Record<string, unknown>).client_id !== "string" ||
+    !(data as Record<string, unknown>).client_id
+  ) {
+    throw new OAuthError(
+      "invalid_client_metadata",
+      "Dynamic client registration response missing client_id",
+    );
+  }
+  return data as OAuthClientInformationFull;
+}
+
+export interface StartAuthorizationOptions {
+  metadata?: OAuthMetadata | undefined;
+  clientInformation: OAuthClientInformation;
+  redirectUrl: string | URL;
+  scope?: string | undefined;
+  state?: string | undefined;
+  resource?: string | URL | undefined;
+}
+
+/**
+ * Prepare an OAuth 2.1 Authorization Code + PKCE S256 authorization URL.
+ * Validates PKCE S256 support when advertised and allows `localhost`, `127.0.0.1`,
+ * and `[::1]` loopback redirect URIs per MCP 2025-11-25.
+ */
+export async function startAuthorization(
+  issuerUrl: string | URL,
+  {
+    metadata,
+    clientInformation,
+    redirectUrl,
+    scope,
+    state,
+    resource,
+  }: StartAuthorizationOptions,
+): Promise<{ authorizationUrl: URL; codeVerifier: string }> {
+  const validatedRedirect = validateRedirectUrl(redirectUrl);
+
+  if (
+    metadata?.code_challenge_methods_supported &&
+    !metadata.code_challenge_methods_supported.includes("S256")
+  ) {
+    throw new OAuthError(
+      "invalid_request",
+      "Authorization server does not support PKCE S256",
+    );
+  }
+
+  const authorizationUrl = metadata?.authorization_endpoint
+    ? new URL(metadata.authorization_endpoint)
+    : new URL("/authorize", issuerUrl);
+
+  const { code_verifier, code_challenge } = await generatePKCEChallenge();
+
+  authorizationUrl.searchParams.set("response_type", "code");
+  authorizationUrl.searchParams.set("client_id", clientInformation.client_id);
+  authorizationUrl.searchParams.set("code_challenge", code_challenge);
+  authorizationUrl.searchParams.set("code_challenge_method", "S256");
+  authorizationUrl.searchParams.set("redirect_uri", validatedRedirect.href);
+
+  if (state) {
+    authorizationUrl.searchParams.set("state", state);
+  }
+  if (scope) {
+    authorizationUrl.searchParams.set("scope", scope);
+  }
+  if (resource) {
+    authorizationUrl.searchParams.set("resource", String(resource));
+  }
+
+  return { authorizationUrl, codeVerifier: code_verifier };
+}
+
+export interface ExchangeAuthorizationOptions {
+  metadata?: OAuthMetadata | undefined;
+  clientInformation: OAuthClientInformation;
+  authorizationCode: string;
+  codeVerifier: string;
+  redirectUri: string | URL;
+  resource?: string | URL | undefined;
+  addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
+  fetchFn?: FetchLike | undefined;
+}
+
+/**
+ * Exchange an authorization code and PKCE code verifier for OAuth tokens.
+ */
+export async function exchangeAuthorization(
+  issuerUrl: string | URL,
+  {
+    metadata,
+    clientInformation,
+    authorizationCode,
+    codeVerifier,
+    redirectUri,
+    resource,
+    addClientAuthentication,
+    fetchFn = fetch,
+  }: ExchangeAuthorizationOptions,
+): Promise<OAuthTokens> {
+  const tokenEndpoint = metadata?.token_endpoint
+    ? new URL(metadata.token_endpoint)
+    : new URL("/token", issuerUrl);
+
+  const headers = new Headers({
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  });
+  const params = new URLSearchParams({
+    grant_type: "authorization_code",
+    code: authorizationCode,
+    code_verifier: codeVerifier,
+    redirect_uri: String(redirectUri),
+  });
+  if (resource) {
+    params.set("resource", String(resource));
+  }
+
+  await applyClientAuthentication(
+    headers,
+    params,
+    tokenEndpoint,
+    clientInformation,
+    metadata,
+    addClientAuthentication,
+  );
+
+  const response = await fetchFn(tokenEndpoint, {
+    method: "POST",
+    headers,
+    body: params.toString(),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  return parseTokens(await response.json());
+}
+
+export interface RefreshAuthorizationOptions {
+  metadata?: OAuthMetadata | undefined;
+  clientInformation: OAuthClientInformation;
+  refreshToken: string;
+  resource?: string | URL | undefined;
+  scope?: string | undefined;
+  addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
+  fetchFn?: FetchLike | undefined;
+}
+
+/**
+ * Refresh an OAuth access token using a refresh token.
+ */
+export async function refreshAuthorization(
+  issuerUrl: string | URL,
+  {
+    metadata,
+    clientInformation,
+    refreshToken,
+    resource,
+    scope,
+    addClientAuthentication,
+    fetchFn = fetch,
+  }: RefreshAuthorizationOptions,
+): Promise<OAuthTokens> {
+  const tokenEndpoint = metadata?.token_endpoint
+    ? new URL(metadata.token_endpoint)
+    : new URL("/token", issuerUrl);
+
+  const headers = new Headers({
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  });
+  const params = new URLSearchParams({
+    grant_type: "refresh_token",
+    refresh_token: refreshToken,
+  });
+  if (resource) {
+    params.set("resource", String(resource));
+  }
+  if (scope) {
+    params.set("scope", scope);
+  }
+
+  await applyClientAuthentication(
+    headers,
+    params,
+    tokenEndpoint,
+    clientInformation,
+    metadata,
+    addClientAuthentication,
+  );
+
+  const response = await fetchFn(tokenEndpoint, {
+    method: "POST",
+    headers,
+    body: params.toString(),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  const tokens = parseTokens(await response.json());
+  // Preserve existing refresh_token if the server did not rotate it.
+  if (!tokens.refresh_token) {
+    tokens.refresh_token = refreshToken;
+  }
+  return tokens;
+}
+
+export interface FetchTokenOptions {
+  metadata?: OAuthMetadata | undefined;
+  clientInformation: OAuthClientInformation;
+  params: URLSearchParams;
+  resource?: string | URL | undefined;
+  addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
+  fetchFn?: FetchLike | undefined;
+}
+
+/**
+ * Execute a custom token endpoint grant (such as `client_credentials`).
+ */
+export async function fetchToken(
+  issuerUrl: string | URL,
+  {
+    metadata,
+    clientInformation,
+    params: inputParams,
+    resource,
+    addClientAuthentication,
+    fetchFn = fetch,
+  }: FetchTokenOptions,
+): Promise<OAuthTokens> {
+  const tokenEndpoint = metadata?.token_endpoint
+    ? new URL(metadata.token_endpoint)
+    : new URL("/token", issuerUrl);
+
+  const headers = new Headers({
+    "Content-Type": "application/x-www-form-urlencoded",
+    Accept: "application/json",
+  });
+  const params = new URLSearchParams(inputParams);
+  if (resource && !params.has("resource")) {
+    params.set("resource", String(resource));
+  }
+
+  await applyClientAuthentication(
+    headers,
+    params,
+    tokenEndpoint,
+    clientInformation,
+    metadata,
+    addClientAuthentication,
+  );
+
+  const response = await fetchFn(tokenEndpoint, {
+    method: "POST",
+    headers,
+    body: params.toString(),
+  });
+
+  if (!response.ok) {
+    throw await parseErrorResponse(response);
+  }
+
+  return parseTokens(await response.json());
+}
+
+function coversScopes(
+  granted: string | undefined,
+  required: string | undefined,
+): boolean {
+  if (!required) return true;
+  if (!granted) return true; // AS omitted scope field; assume granted
+  const grantedSet = new Set(granted.split(/\s+/).filter(Boolean));
+  return required
+    .split(/\s+/)
+    .filter(Boolean)
+    .every((s) => grantedSet.has(s));
+}
+
+export interface AuthOptions {
+  serverUrl: string | URL;
+  authorizationCode?: string | undefined;
+  scope?: string | undefined;
+  resourceMetadataUrl?: string | URL | undefined;
+  fetchFn?: FetchLike | undefined;
+}
+
+/**
+ * Full MCP-compatible OAuth 2.1 client orchestrator.
+ *
+ * 1. Discovers Protected Resource Metadata (RFC 9728).
+ * 2. Discovers Authorization Server Metadata (RFC 8414 / OIDC).
+ * 3. Resolves client identity: pre-registered -> CIMD -> DCR.
+ * 4. Exchanges an `authorizationCode`, refreshes existing tokens, runs
+ *    `prepareTokenRequest` (`client_credentials`), or initiates PKCE S256
+ *    redirect via `provider.redirectToAuthorization()`.
+ */
+export async function auth(
+  provider: OAuthClientProvider,
+  {
+    serverUrl,
+    authorizationCode,
+    scope,
+    resourceMetadataUrl,
+    fetchFn = fetch,
+  }: AuthOptions,
+): Promise<AuthResult> {
+  let resourceMetadata: OAuthProtectedResourceMetadata | undefined;
+  try {
+    resourceMetadata = await discoverOAuthProtectedResourceMetadata(
+      serverUrl,
+      { resourceMetadataUrl },
+      fetchFn,
+    );
+  } catch {
+    // Server may not serve RFC 9728 metadata; fall back to server origin as AS.
+  }
+
+  const resource = resourceMetadata?.resource
+    ? new URL(resourceMetadata.resource)
+    : canonicalResourceUrl(serverUrl);
+
+  const authorizationServerUrl = resourceMetadata?.authorization_servers?.[0]
+    ? new URL(resourceMetadata.authorization_servers[0])
+    : new URL("/", typeof serverUrl === "string" ? new URL(serverUrl) : serverUrl);
+
+  const metadata = await discoverAuthorizationServerMetadata(
+    authorizationServerUrl,
+    undefined,
+    fetchFn,
+  );
+
+  // Client identification priority per MCP 2025-11-25:
+  // 1. Pre-registered clientInformation()
+  // 2. Client ID Metadata Document (CIMD) when AS supports it
+  // 3. Dynamic Client Registration (RFC 7591)
+  let clientInformation = await provider.clientInformation();
+  if (!clientInformation) {
+    if (
+      provider.clientMetadataUrl &&
+      metadata?.client_id_metadata_document_supported === true
+    ) {
+      if (!isValidClientMetadataUrl(provider.clientMetadataUrl)) {
+        throw new OAuthError(
+          "invalid_client_metadata",
+          "clientMetadataUrl must be an HTTPS URL with a non-root path",
+        );
+      }
+      clientInformation = { client_id: provider.clientMetadataUrl };
+    } else if (metadata?.registration_endpoint || !authorizationCode) {
+      if (!metadata?.registration_endpoint && !provider.saveClientInformation) {
+        throw new OAuthError(
+          "invalid_client",
+          "No client information available and authorization server does not support dynamic registration",
+        );
+      }
+      const registered = await registerClient(authorizationServerUrl, {
+        metadata,
+        clientMetadata: provider.clientMetadata,
+        fetchFn,
+      });
+      await provider.saveClientInformation?.(registered);
+      clientInformation = registered;
+    } else {
+      throw new OAuthError(
+        "invalid_client",
+        "Client information is required to exchange authorization code",
+      );
+    }
+  }
+
+  // Step A: Completing an authorization code callback.
+  if (authorizationCode !== undefined) {
+    if (!provider.redirectUrl) {
+      throw new OAuthError(
+        "invalid_request",
+        "redirectUrl is required to exchange an authorization code",
+      );
+    }
+    const codeVerifier = await provider.codeVerifier();
+    const tokens = await exchangeAuthorization(authorizationServerUrl, {
+      metadata,
+      clientInformation,
+      authorizationCode,
+      codeVerifier,
+      redirectUri: provider.redirectUrl,
+      resource,
+      addClientAuthentication: provider.addClientAuthentication?.bind(provider),
+      fetchFn,
+    });
+    await provider.saveTokens(tokens);
+    return "AUTHORIZED";
+  }
+
+  const effectiveScope =
+    scope ??
+    resourceMetadata?.scopes_supported?.join(" ") ??
+    provider.clientMetadata.scope;
+
+  // Step B: Try refreshing an existing refresh_token if available.
+  const existingTokens = await provider.tokens();
+  if (existingTokens?.refresh_token) {
+    try {
+      const refreshed = await refreshAuthorization(authorizationServerUrl, {
+        metadata,
+        clientInformation,
+        refreshToken: existingTokens.refresh_token,
+        resource,
+        scope,
+        addClientAuthentication: provider.addClientAuthentication?.bind(provider),
+        fetchFn,
+      });
+      if (coversScopes(refreshed.scope, scope)) {
+        await provider.saveTokens(refreshed);
+        return "AUTHORIZED";
+      }
+      // Refreshed token did not cover stepped-up scope; fall through to re-authorize.
+    } catch (error) {
+      if (error instanceof OAuthError && error.errorCode === "invalid_client") {
+        await provider.invalidateCredentials?.("all");
+      } else {
+        await provider.invalidateCredentials?.("tokens");
+      }
+    }
+  }
+
+  // Step C: Non-interactive grant via provider.prepareTokenRequest (e.g. client_credentials).
+  if (provider.prepareTokenRequest) {
+    const tokenParams = await provider.prepareTokenRequest(effectiveScope);
+    if (tokenParams) {
+      const tokens = await fetchToken(authorizationServerUrl, {
+        metadata,
+        clientInformation,
+        params: tokenParams,
+        resource,
+        addClientAuthentication: provider.addClientAuthentication?.bind(provider),
+        fetchFn,
+      });
+      await provider.saveTokens(tokens);
+      return "AUTHORIZED";
+    }
+  }
+
+  // Step D: Interactive Authorization Code + PKCE S256 flow.
+  if (!provider.redirectUrl) {
+    throw new OAuthError(
+      "invalid_request",
+      "redirectUrl is required for interactive OAuth authorization",
+    );
+  }
+  const state = provider.state ? await provider.state() : undefined;
+  const { authorizationUrl, codeVerifier } = await startAuthorization(
+    authorizationServerUrl,
+    {
+      metadata,
+      clientInformation,
+      redirectUrl: provider.redirectUrl,
+      scope: effectiveScope,
+      state,
+      resource,
+    },
+  );
+  await provider.saveCodeVerifier(codeVerifier);
+  await provider.redirectToAuthorization(authorizationUrl);
+  return "REDIRECT";
+}

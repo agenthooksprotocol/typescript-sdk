@@ -121,9 +121,9 @@ export async function evaluateRegistration(
       harness: { name: "test", version: "1" },
       source: "urn:ahp:interop:catalogue",
       capabilities: catalogueHostCapabilities,
-      auth: hooksAuth({
+      auth: {
         resolveEnvironmentVariable: (name) => context.environment?.[name],
-      }),
+      },
     });
     await hooks.initialized;
     return registrationPolicy(parsed.value, manifest, requirements, context);

@@ -4,7 +4,7 @@ import { createRequire } from "node:module";
 const require = createRequire(
   new URL("../packages/sdk/package.json", import.meta.url),
 );
-const { Hooks, auth, Attachment } = await import(
+const { Hooks, Attachment } = await import(
   require.resolve("agenthooksprotocol/client")
 );
 const { hooks, attachments } = await import(
@@ -16,12 +16,12 @@ const { hooks, attachments } = await import(
 test("client network delegation preserves independent event and upload authentication", async () => {
   const received = [];
   const bindings = [];
-  const provider = auth({
+  const provider = {
     resolveEnvironmentVariable: (name, context) => {
       bindings.push({ name, purpose: context.purpose });
       return { EVENT_TOKEN: "event-token", UPLOAD_TOKEN: "upload-token" }[name];
     },
-  });
+  };
   const client = new Hooks(
     {
       protocolVersion: "draft",

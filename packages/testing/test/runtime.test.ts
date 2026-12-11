@@ -246,7 +246,7 @@ test("public boundaries settle intercepts before observers with one occurrence i
           intercept: { modifyInput: "merge", message: true },
         },
       },
-      auth: auth({ authenticate: async () => ({ token: "runtime-token" }) }),
+      auth: { bearerToken: "runtime-token" },
     },
   );
   try {

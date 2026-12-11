@@ -5,7 +5,7 @@ import { createServer } from "node:http";
 import {
   BackendTransport,
   Hooks,
-  auth,
+  ClientCredentialsProvider,
   Attachment,
 } from "agenthooksprotocol/client";
 
@@ -66,7 +66,6 @@ function hooks(headers, fetcher, { timeoutMs = 10000, authentication, ...options
       source: "urn:test:headers",
       harness: { name: "test", version: "1" },
       capabilities: { toolBefore: { intercept: { deny: true } } },
-      auth: { credential: () => undefined, challenge: () => false },
       fetch: fetcher,
       ...options,
     },
@@ -74,52 +73,59 @@ function hooks(headers, fetcher, { timeoutMs = 10000, authentication, ...options
 }
 test("custom event headers never enter OAuth discovery, issuer metadata or token exchange", async () => {
   const issuer = "https://identity.example.com";
-  const resource = "https://example.com";
+  const resource = "https://example.com/events";
   const requests = [];
   let events = 0;
   let resolutions = 0;
-  const provider = auth({
-    resolveHostname: async () => ["93.184.216.34"],
-    selectClient: () => ({
-      type: "oauth",
-      issuer,
-      resource,
-      clientId: "client",
-      flow: "client_credentials",
-    }),
-    resolveCredentialReference() {
-      resolutions++;
-      return "event-only";
-    },
-    fetch: async (url, init = {}) => {
-      requests.push(String(url));
+  const provider = new ClientCredentialsProvider({
+    clientId: "client",
+    clientSecret: "secret",
+  });
+  const h = hooks(
+    { "X-Key": { valueRef: "key" } },
+    async (url, init = {}) => {
+      const target = String(url);
+      requests.push(target);
+      if (target === resource) {
+        assert.equal(new Headers(init.headers).get("x-key"), "event-only");
+        if (!new Headers(init.headers).get("authorization")) {
+          return new Response(null, {
+            status: 401,
+            headers: {
+              "WWW-Authenticate": `Bearer resource_metadata="https://example.com/.well-known/oauth-protected-resource/events"`,
+            },
+          });
+        }
+        assert.equal(new Headers(init.headers).get("authorization"), "Bearer oauth-secret");
+        events++;
+        return reply(init);
+      }
       assert.equal(new Headers(init.headers).has("x-key"), false);
-      if (String(url).includes("oauth-protected-resource"))
+      if (target.includes("oauth-protected-resource")) {
         return Response.json({ resource, authorization_servers: [issuer] });
-      if (String(url).includes("well-known"))
+      }
+      if (target.includes("well-known")) {
         return Response.json({
           issuer,
+          authorization_endpoint: `${issuer}/authorize`,
           token_endpoint: `${issuer}/token`,
           grant_types_supported: ["client_credentials"],
-          token_endpoint_auth_methods_supported: ["none"],
         });
+      }
       return Response.json({
         access_token: "oauth-secret",
         token_type: "Bearer",
         expires_in: 3600,
       });
     },
-  });
-  const h = hooks(
-    { "X-Key": { valueRef: "key" } },
-    async (_url, init) => {
-      assert.equal(new Headers(init.headers).get("x-key"), "event-only");
-      events++;
-      return reply(init);
-    },
     {
-      auth: provider,
-      authentication: { type: "oauth", issuer, resource, clientId: "client", flow: "client_credentials" },
+      authProvider: provider,
+      auth: {
+        resolveCredentialReference() {
+          resolutions++;
+          return "event-only";
+        },
+      },
     },
   );
   try {
@@ -130,7 +136,6 @@ test("custom event headers never enter OAuth discovery, issuer metadata or token
     );
     assert.equal(events, 1);
     assert.equal(resolutions, 1);
-    assert.ok(!requests.some((url) => url.includes("oauth-protected-resource")), "configured presets skip protected-resource discovery");
     assert.ok(requests.includes(`${issuer}/token`));
   } finally {
     await h.close();
@@ -169,7 +174,6 @@ test("backend uploads share configured headers without leaking to another backen
       source: "urn:test:headers",
       harness: { name: "test", version: "1" },
       capabilities: { turnStart: { intercept: { deny: true } } },
-      auth: { credential: () => undefined, challenge: () => false },
       fetch: async (url, init) => {
         seen.push([url, new Headers(init.headers).get("x-key")]);
         if (url.includes("/upload-"))
@@ -301,24 +305,19 @@ for (const source of [
         return new Response(null, { status: 401 });
       },
       {
-        auth: auth({
+        auth: {
           resolveCredentialReference: (reference) => {
             assert.equal(reference, "authorization");
             return "Bearer abc123";
           },
           resolveEnvironmentVariable: () => "Bearer abc123",
-          credential() {
-            assert.fail("explicit Authorization must suppress acquisition");
+          authProvider: () => {
+            assert.fail("explicit Authorization must suppress OAuth provider");
           },
-          challenge() {
-            assert.fail("explicit Authorization must suppress challenge");
+          bearerToken: () => {
+            assert.fail("explicit Authorization must suppress bearerToken");
           },
-          fetch() {
-            assert.fail(
-              "explicit Authorization must suppress discovery/token I/O",
-            );
-          },
-        }),
+        },
       },
     );
     try {
@@ -337,11 +336,8 @@ test("missing explicit Authorization fails rather than falling back to auth", as
     {
       auth: {
         resolveCredentialReference: () => undefined,
-        credential() {
+        bearerToken: () => {
           assert.fail("no fallback");
-        },
-        challenge() {
-          assert.fail("no challenge");
         },
       },
     },
@@ -418,22 +414,19 @@ for (const uploadStatus of [201, 401]) {
         source: "urn:test:headers",
         harness: { name: "test", version: "1" },
         capabilities: { turnStart: { intercept: { deny: true } } },
-        auth: auth({
+        auth: {
           resolveCredentialReference(reference, context) {
             assert.equal(reference, "configured-auth");
             contexts.push(context);
             return "Bearer abc123";
           },
-          credential() {
-            assert.fail("no credential acquisition for upload or event");
+          authProvider() {
+            assert.fail("no OAuth provider for explicit Authorization");
           },
-          challenge() {
-            assert.fail("no challenge for explicit Authorization");
+          bearerToken() {
+            assert.fail("no bearerToken for explicit Authorization");
           },
-          fetch() {
-            assert.fail("no discovery or token requests");
-          },
-        }),
+        },
       },
     );
     try {
@@ -668,19 +661,28 @@ test("Hooks resolves headers once per dispatch, reuses them for the challenged r
   let resolutions = 0;
   let calls = 0;
   const seen = [];
+  const provider = new ClientCredentialsProvider({
+    clientId: "c",
+    clientSecret: "s",
+  });
+  provider.saveTokens({ access_token: "auth-only", token_type: "Bearer" });
   const h = hooks(
     { "X-Key": { valueRef: "key" } },
-    async (_url, init) => {
+    async (url, init) => {
+      const target = String(url);
+      if (target.includes("well-known")) return new Response(null, { status: 404 });
+      if (target.endsWith("/token")) {
+        return Response.json({ access_token: "auth-only", token_type: "Bearer" });
+      }
       calls++;
       seen.push(new Headers(init.headers));
       assert.equal(init.redirect, "error");
       return calls === 1 ? new Response(null, { status: 401 }) : reply(init);
     },
     {
+      authProvider: provider,
       auth: {
         resolveCredentialReference: () => `secret-${++resolutions}`,
-        credential: () => ({ type: "bearer", token: "auth-only" }),
-        challenge: () => true,
       },
     },
   );
@@ -712,8 +714,6 @@ test("Hooks rejects invalid static headers on initialization and bounds resoluti
     {
       timeoutMs: 50,
       auth: {
-        credential: () => undefined,
-        challenge() {},
         resolveCredentialReference: () => new Promise(() => {}),
       },
     },

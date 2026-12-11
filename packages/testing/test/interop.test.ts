@@ -1,5 +1,6 @@
 import test from "node:test";
 import assert from "node:assert/strict";
+import { resolveBearerToken } from "agenthooksprotocol/client";
 import { spawn } from "node:child_process";
 import process from "node:process";
 import { Hooks, Attachment } from "agenthooksprotocol/client";
@@ -48,11 +49,10 @@ test("public auth resolves credential references outside protocol payloads and f
     { type: "bearer" as const, tokenEnv: "AHP_TEST_BEARER" },
     { type: "bearer" as const, tokenRef: "bearer" },
   ]) {
-    const credential = await provider.authenticate({
+    const token = await resolveBearerToken(binding, provider, {
       url: "http://127.0.0.1:1/bearer",
-      authentication: binding,
     });
-    assert.equal(credential?.token, credentials.bearer);
+    assert.equal(token, credentials.bearer);
   }
   for (const binding of [
     { type: "bearer" as const, tokenEnv: "MISSING" },
@@ -60,9 +60,8 @@ test("public auth resolves credential references outside protocol payloads and f
   ]) {
     let rejected = false;
     try {
-      await provider.authenticate({
+      await resolveBearerToken(binding, provider, {
         url: "http://127.0.0.1:1/bearer",
-        authentication: binding,
       });
     } catch {
       rejected = true;
