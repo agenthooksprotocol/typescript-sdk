@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.18.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.17.0...agenthooksprotocol-v0.18.0) (2026-12-11)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** align client and server OAuth with MCP SDK ([#62](https://github.com/agenthooksprotocol/typescript-sdk/issues/62))
+
+### Features
+
+* **oauth:** align client and server OAuth with MCP SDK ([#62](https://github.com/agenthooksprotocol/typescript-sdk/issues/62)) ([73d187b](https://github.com/agenthooksprotocol/typescript-sdk/commit/73d187b6c2675bc1134369a5831ee2a886839130))
+
 ## [0.17.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.16.0...agenthooksprotocol-v0.17.0) (2026-11-22)
 
 
