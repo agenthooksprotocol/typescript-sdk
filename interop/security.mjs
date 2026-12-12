@@ -193,6 +193,7 @@ export async function accessToken(config) {
       },
       params,
       resource: config.audience ?? "urn:ahp:interop:local-server",
+      allowPrivateAddresses: true,
       fetchFn: (url, init) =>
         fetch(url, {
           ...init,

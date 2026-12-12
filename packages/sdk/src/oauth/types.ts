@@ -135,6 +135,8 @@ export interface OAuthClientProvider {
   readonly redirectUrl?: string | URL | undefined;
   readonly clientMetadata: OAuthClientMetadata;
   clientMetadataUrl?: string | undefined;
+  /** Optional explicit token endpoint override (bypasses AS metadata discovery). */
+  readonly tokenEndpoint?: string | URL | undefined;
   state?(): string | Promise<string>;
   clientInformation():
     | OAuthClientInformation

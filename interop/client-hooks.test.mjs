@@ -322,6 +322,7 @@ test("top-level authentication override handles a challenge and replays the inte
     config(s.url),
     options({
       authProvider: provider,
+      auth: { allowPrivateAddresses: true },
     }),
   );
   try {

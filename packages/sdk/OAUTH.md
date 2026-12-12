@@ -1,6 +1,6 @@
 # OAuth 2.1 for Agent Hooks Protocol
 
-`agenthooksprotocol/oauth` provides zero-dependency, MCP-aligned OAuth 2.1 client and resource-server primitives built on standard Web Fetch and Web Crypto APIs (RFC 9728, RFC 8414, OpenID Connect Discovery, RFC 7591, RFC 8707, PKCE S256, and Client ID Metadata Documents).
+`agenthooksprotocol/oauth` provides zero-dependency, MCP-aligned OAuth 2.1 client and resource-server primitives built on standard Web Fetch and Web Crypto APIs (RFC 9728, RFC 8414, OpenID Connect Discovery, RFC 7591, RFC 8707, RFC 7523, RFC 8693, PKCE S256, and Client ID Metadata Documents).
 
 The client `OAuthClientProvider` interface is structurally compatible with `@modelcontextprotocol/sdk/client/auth.js`: any existing MCP `OAuthClientProvider` implementation can be passed directly to `auth()` or `Hooks` with zero adapter.
 
@@ -47,9 +47,11 @@ if (result === "REDIRECT") {
    - Runs `provider.prepareTokenRequest()` for non-interactive grants such as `client_credentials`.
    - Otherwise generates a PKCE S256 challenge, calls `provider.saveCodeVerifier()` and `provider.redirectToAuthorization()`, and returns `"REDIRECT"`. HTTP loopback redirects allow `127.0.0.1`, `[::1]`, and `localhost`.
 
-## Unattended flows: `ClientCredentialsProvider`
+## Unattended and workload identity flows
 
-For server-to-server or CI harnesses, use `ClientCredentialsProvider`:
+### `ClientCredentialsProvider`
+
+For server-to-server or CI harnesses using shared client secrets:
 
 ```ts
 import { ClientCredentialsProvider } from "agenthooksprotocol/oauth";
@@ -62,6 +64,59 @@ const provider = new ClientCredentialsProvider({
   tokenEndpointAuthMethod: "client_secret_basic",
 });
 ```
+
+### `PrivateKeyJwtProvider` (RFC 7523 `private_key_jwt`)
+
+For asymmetric client authentication without shared secrets (RS256, RS384, RS512, ES256, ES384 via Web Crypto, accepting PKCS#8 PEM, JWK, or `CryptoKey`):
+
+```ts
+import { PrivateKeyJwtProvider } from "agenthooksprotocol/oauth";
+
+const provider = new PrivateKeyJwtProvider({
+  clientId: "my-client",
+  privateKey: process.env.AHP_PRIVATE_KEY_PEM!,
+  algorithm: "ES256",
+  keyId: "key-2026-01",
+  scope: "hooks:write",
+});
+```
+
+### `JwtBearerProvider` (RFC 7523) and `TokenExchangeProvider` (RFC 8693 / ID-JAG)
+
+For clientless workload identity and Enterprise-Managed Authorization (EMA):
+
+```ts
+import {
+  JwtBearerProvider,
+  TokenExchangeProvider,
+  TOKEN_TYPE_ID_TOKEN,
+  TOKEN_TYPE_ID_JAG,
+} from "agenthooksprotocol/oauth";
+
+// Exchange an enterprise ID token for an ID-JAG (RFC 8693):
+const idJagProvider = new TokenExchangeProvider({
+  subjectToken: () => getEnterpriseIdToken(),
+  subjectTokenType: TOKEN_TYPE_ID_TOKEN,
+  requestedTokenType: TOKEN_TYPE_ID_JAG,
+  audience: "https://as.hooks.example.com",
+  resource: "https://hooks.example.com/api/hooks",
+  tokenEndpoint: "https://idp.corp.example.com/oauth2/token",
+});
+
+// Present a workload JWT or ID-JAG to the resource's authorization server (RFC 7523):
+const workloadProvider = new JwtBearerProvider({
+  assertion: () => getWorkloadJwt(),
+  scope: "hooks:write",
+});
+```
+
+Both providers implement `OAuthClientProvider` and plug directly into `auth()` and `Hooks({ authProvider })`.
+
+## SSRF protection (`allowPrivateAddresses`)
+
+By default, discovery (`discoverOAuthProtectedResourceMetadata`, `discoverAuthorizationServerMetadata`), registration (`registerClient`), and token requests (`exchangeAuthorization`, `refreshAuthorization`, `fetchToken`, `auth`) enforce `assertSafeUrl()`: they require `https:` and reject loopback (`127.0.0.0/8`, `::1`, `localhost`), RFC 1918 private networks (`10.0.0.0/8`, `172.16.0.0/12`, `192.168.0.0/16`), link-local / cloud metadata addresses (`169.254.169.254`, `fe80::/10`, `metadata.google.internal`), and IPv6 ULA (`fc00::/7`).
+
+For local development against `http://127.0.0.1` or `http://localhost`, explicitly opt in with `allowPrivateAddresses: true` on `auth()` / discovery options or `Hooks({ auth: { allowPrivateAddresses: true } })`.
 
 ## Integrating with `Hooks`
 
