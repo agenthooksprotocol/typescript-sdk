@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.19.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.18.0...agenthooksprotocol-v0.19.0) (2026-12-12)
+
+
+### Features
+
+* **oauth:** add private_key_jwt, workload identity grants, and SSRF guard ([#64](https://github.com/agenthooksprotocol/typescript-sdk/issues/64)) ([5daca5c](https://github.com/agenthooksprotocol/typescript-sdk/commit/5daca5c7c61a98d83f62a34de4ddc9189a72f69c))
+
 ## [0.18.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.17.0...agenthooksprotocol-v0.18.0) (2026-12-11)
 
 
