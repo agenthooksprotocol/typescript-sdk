@@ -176,6 +176,7 @@ export function clientAuth(mode: string, _origin: string): ClientAuthOptions {
       : {}),
     ...(mode === "oauth"
       ? {
+          allowPrivateAddresses: true,
           authProvider: new ClientCredentialsProvider({
             clientId: fixture.credentials.clientId,
             clientSecret: fixture.credentials.clientSecret,

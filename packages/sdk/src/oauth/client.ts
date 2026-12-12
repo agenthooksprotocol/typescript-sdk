@@ -8,6 +8,7 @@
  */
 
 import {
+  assertSafeUrl,
   discoverAuthorizationServerMetadata,
   discoverOAuthProtectedResourceMetadata,
 } from "./discovery.js";
@@ -110,12 +111,16 @@ async function applyClientAuthentication(
   headers: Headers,
   params: URLSearchParams,
   tokenEndpoint: URL,
-  clientInformation: OAuthClientInformation,
+  clientInformation: OAuthClientInformation | undefined,
   metadata?: OAuthMetadata,
   addClientAuthentication?: OAuthClientProvider["addClientAuthentication"],
 ): Promise<void> {
   if (addClientAuthentication) {
     await addClientAuthentication(headers, params, tokenEndpoint, metadata);
+    return;
+  }
+
+  if (!clientInformation) {
     return;
   }
 
@@ -139,6 +144,8 @@ export interface RegisterClientOptions {
   metadata?: OAuthMetadata | undefined;
   clientMetadata: OAuthClientMetadata;
   fetchFn?: FetchLike | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -146,11 +153,19 @@ export interface RegisterClientOptions {
  */
 export async function registerClient(
   issuerUrl: string | URL,
-  { metadata, clientMetadata, fetchFn = fetch }: RegisterClientOptions,
+  {
+    metadata,
+    clientMetadata,
+    fetchFn = fetch,
+    allowPrivateAddresses,
+  }: RegisterClientOptions,
 ): Promise<OAuthClientInformationFull> {
-  const endpoint = metadata?.registration_endpoint
-    ? new URL(metadata.registration_endpoint)
-    : new URL("/register", issuerUrl);
+  const endpoint = assertSafeUrl(
+    metadata?.registration_endpoint
+      ? new URL(metadata.registration_endpoint)
+      : new URL("/register", issuerUrl),
+    { allowPrivateAddresses },
+  );
 
   const payload: Record<string, unknown> = { ...clientMetadata };
   if (clientMetadata.redirect_uris) {
@@ -257,6 +272,8 @@ export interface ExchangeAuthorizationOptions {
   resource?: string | URL | undefined;
   addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
   fetchFn?: FetchLike | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -273,11 +290,15 @@ export async function exchangeAuthorization(
     resource,
     addClientAuthentication,
     fetchFn = fetch,
+    allowPrivateAddresses,
   }: ExchangeAuthorizationOptions,
 ): Promise<OAuthTokens> {
-  const tokenEndpoint = metadata?.token_endpoint
-    ? new URL(metadata.token_endpoint)
-    : new URL("/token", issuerUrl);
+  const tokenEndpoint = assertSafeUrl(
+    metadata?.token_endpoint
+      ? new URL(metadata.token_endpoint)
+      : new URL("/token", issuerUrl),
+    { allowPrivateAddresses },
+  );
 
   const headers = new Headers({
     "Content-Type": "application/x-www-form-urlencoded",
@@ -323,6 +344,8 @@ export interface RefreshAuthorizationOptions {
   scope?: string | undefined;
   addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
   fetchFn?: FetchLike | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -338,11 +361,15 @@ export async function refreshAuthorization(
     scope,
     addClientAuthentication,
     fetchFn = fetch,
+    allowPrivateAddresses,
   }: RefreshAuthorizationOptions,
 ): Promise<OAuthTokens> {
-  const tokenEndpoint = metadata?.token_endpoint
-    ? new URL(metadata.token_endpoint)
-    : new URL("/token", issuerUrl);
+  const tokenEndpoint = assertSafeUrl(
+    metadata?.token_endpoint
+      ? new URL(metadata.token_endpoint)
+      : new URL("/token", issuerUrl),
+    { allowPrivateAddresses },
+  );
 
   const headers = new Headers({
     "Content-Type": "application/x-www-form-urlencoded",
@@ -388,15 +415,20 @@ export async function refreshAuthorization(
 
 export interface FetchTokenOptions {
   metadata?: OAuthMetadata | undefined;
-  clientInformation: OAuthClientInformation;
+  clientInformation?: OAuthClientInformation | undefined;
   params: URLSearchParams;
   resource?: string | URL | undefined;
+  /** Optional explicit token endpoint override (takes precedence over `metadata.token_endpoint`). */
+  tokenEndpoint?: string | URL | undefined;
   addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
   fetchFn?: FetchLike | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
- * Execute a custom token endpoint grant (such as `client_credentials`).
+ * Execute a custom token endpoint grant (such as `client_credentials`,
+ * RFC 7523 `jwt-bearer`, or RFC 8693 `token-exchange`).
  */
 export async function fetchToken(
   issuerUrl: string | URL,
@@ -405,13 +437,20 @@ export async function fetchToken(
     clientInformation,
     params: inputParams,
     resource,
+    tokenEndpoint: explicitTokenEndpoint,
     addClientAuthentication,
     fetchFn = fetch,
+    allowPrivateAddresses,
   }: FetchTokenOptions,
 ): Promise<OAuthTokens> {
-  const tokenEndpoint = metadata?.token_endpoint
-    ? new URL(metadata.token_endpoint)
-    : new URL("/token", issuerUrl);
+  const tokenEndpoint = assertSafeUrl(
+    explicitTokenEndpoint
+      ? new URL(explicitTokenEndpoint)
+      : metadata?.token_endpoint
+        ? new URL(metadata.token_endpoint)
+        : new URL("/token", issuerUrl),
+    { allowPrivateAddresses },
+  );
 
   const headers = new Headers({
     "Content-Type": "application/x-www-form-urlencoded",
@@ -463,6 +502,8 @@ export interface AuthOptions {
   scope?: string | undefined;
   resourceMetadataUrl?: string | URL | undefined;
   fetchFn?: FetchLike | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -470,10 +511,10 @@ export interface AuthOptions {
  *
  * 1. Discovers Protected Resource Metadata (RFC 9728).
  * 2. Discovers Authorization Server Metadata (RFC 8414 / OIDC).
- * 3. Resolves client identity: pre-registered -> CIMD -> DCR.
+ * 3. Resolves client identity: pre-registered -> CIMD -> DCR (or clientless for workload grants).
  * 4. Exchanges an `authorizationCode`, refreshes existing tokens, runs
- *    `prepareTokenRequest` (`client_credentials`), or initiates PKCE S256
- *    redirect via `provider.redirectToAuthorization()`.
+ *    `prepareTokenRequest` (`client_credentials`, `jwt-bearer`, `token-exchange`),
+ *    or initiates PKCE S256 redirect via `provider.redirectToAuthorization()`.
  */
 export async function auth(
   provider: OAuthClientProvider,
@@ -483,16 +524,21 @@ export async function auth(
     scope,
     resourceMetadataUrl,
     fetchFn = fetch,
+    allowPrivateAddresses,
   }: AuthOptions,
 ): Promise<AuthResult> {
   let resourceMetadata: OAuthProtectedResourceMetadata | undefined;
   try {
     resourceMetadata = await discoverOAuthProtectedResourceMetadata(
       serverUrl,
-      { resourceMetadataUrl },
+      { resourceMetadataUrl, allowPrivateAddresses },
       fetchFn,
     );
-  } catch {
+  } catch (error) {
+    // Never swallow SSRF / protocol policy errors.
+    if (error instanceof OAuthError) {
+      throw error;
+    }
     // Server may not serve RFC 9728 metadata; fall back to server origin as AS.
   }
 
@@ -504,18 +550,32 @@ export async function auth(
     ? new URL(resourceMetadata.authorization_servers[0])
     : new URL("/", typeof serverUrl === "string" ? new URL(serverUrl) : serverUrl);
 
-  const metadata = await discoverAuthorizationServerMetadata(
-    authorizationServerUrl,
-    undefined,
-    fetchFn,
-  );
+  const explicitTokenEndpoint = provider.tokenEndpoint
+    ? assertSafeUrl(provider.tokenEndpoint, { allowPrivateAddresses })
+    : undefined;
+
+  const metadata = explicitTokenEndpoint
+    ? undefined
+    : await discoverAuthorizationServerMetadata(
+        authorizationServerUrl,
+        { allowPrivateAddresses },
+        fetchFn,
+      );
 
   // Client identification priority per MCP 2025-11-25:
   // 1. Pre-registered clientInformation()
-  // 2. Client ID Metadata Document (CIMD) when AS supports it
-  // 3. Dynamic Client Registration (RFC 7591)
+  // 2. Clientless workload identity grant (prepareTokenRequest without CIMD/DCR)
+  // 3. Client ID Metadata Document (CIMD) when AS supports it
+  // 4. Dynamic Client Registration (RFC 7591)
   let clientInformation = await provider.clientInformation();
-  if (!clientInformation) {
+  const isClientlessGrant =
+    !clientInformation &&
+    authorizationCode === undefined &&
+    provider.prepareTokenRequest !== undefined &&
+    !provider.clientMetadataUrl &&
+    !provider.saveClientInformation;
+
+  if (!clientInformation && !isClientlessGrant) {
     if (
       provider.clientMetadataUrl &&
       metadata?.client_id_metadata_document_supported === true
@@ -538,6 +598,7 @@ export async function auth(
         metadata,
         clientMetadata: provider.clientMetadata,
         fetchFn,
+        allowPrivateAddresses,
       });
       await provider.saveClientInformation?.(registered);
       clientInformation = registered;
@@ -551,6 +612,12 @@ export async function auth(
 
   // Step A: Completing an authorization code callback.
   if (authorizationCode !== undefined) {
+    if (!clientInformation) {
+      throw new OAuthError(
+        "invalid_client",
+        "Client information is required to exchange authorization code",
+      );
+    }
     if (!provider.redirectUrl) {
       throw new OAuthError(
         "invalid_request",
@@ -567,6 +634,7 @@ export async function auth(
       resource,
       addClientAuthentication: provider.addClientAuthentication?.bind(provider),
       fetchFn,
+      allowPrivateAddresses,
     });
     await provider.saveTokens(tokens);
     return "AUTHORIZED";
@@ -579,7 +647,7 @@ export async function auth(
 
   // Step B: Try refreshing an existing refresh_token if available.
   const existingTokens = await provider.tokens();
-  if (existingTokens?.refresh_token) {
+  if (existingTokens?.refresh_token && clientInformation) {
     try {
       const refreshed = await refreshAuthorization(authorizationServerUrl, {
         metadata,
@@ -589,6 +657,7 @@ export async function auth(
         scope,
         addClientAuthentication: provider.addClientAuthentication?.bind(provider),
         fetchFn,
+        allowPrivateAddresses,
       });
       if (coversScopes(refreshed.scope, scope)) {
         await provider.saveTokens(refreshed);
@@ -604,7 +673,8 @@ export async function auth(
     }
   }
 
-  // Step C: Non-interactive grant via provider.prepareTokenRequest (e.g. client_credentials).
+  // Step C: Non-interactive grant via provider.prepareTokenRequest
+  // (e.g. client_credentials, private_key_jwt, jwt-bearer, token-exchange).
   if (provider.prepareTokenRequest) {
     const tokenParams = await provider.prepareTokenRequest(effectiveScope);
     if (tokenParams) {
@@ -613,8 +683,10 @@ export async function auth(
         clientInformation,
         params: tokenParams,
         resource,
+        tokenEndpoint: explicitTokenEndpoint,
         addClientAuthentication: provider.addClientAuthentication?.bind(provider),
         fetchFn,
+        allowPrivateAddresses,
       });
       await provider.saveTokens(tokens);
       return "AUTHORIZED";
@@ -622,6 +694,12 @@ export async function auth(
   }
 
   // Step D: Interactive Authorization Code + PKCE S256 flow.
+  if (!clientInformation) {
+    throw new OAuthError(
+      "invalid_client",
+      "Client information is required for interactive OAuth authorization",
+    );
+  }
   if (!provider.redirectUrl) {
     throw new OAuthError(
       "invalid_request",

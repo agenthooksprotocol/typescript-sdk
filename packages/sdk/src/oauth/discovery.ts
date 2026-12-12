@@ -5,12 +5,187 @@
  * - RFC 6750 / RFC 9728 Bearer WWW-Authenticate parsing
  */
 
-import type {
-  FetchLike,
-  OAuthMetadata,
-  OAuthProtectedResourceMetadata,
-  WWWAuthenticateChallenge,
+import {
+  OAuthError,
+  type FetchLike,
+  type OAuthMetadata,
+  type OAuthProtectedResourceMetadata,
+  type WWWAuthenticateChallenge,
 } from "./types.js";
+
+function isPrivateIpv4(a: number, b: number): boolean {
+  // 0.0.0.0/8 (unspecified), 10.0.0.0/8 (RFC 1918), 127.0.0.0/8 (loopback)
+  if (a === 0 || a === 10 || a === 127) return true;
+  // 100.64.0.0/10 (RFC 6598 CGNAT)
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  // 169.254.0.0/16 (link-local / cloud metadata 169.254.169.254)
+  if (a === 169 && b === 254) return true;
+  // 172.16.0.0/12 (RFC 1918)
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  // 192.168.0.0/16 (RFC 1918)
+  if (a === 192 && b === 168) return true;
+  return false;
+}
+
+function parseIpv4(host: string): [number, number, number, number] | undefined {
+  const parts = host.split(".");
+  if (parts.length !== 4) return undefined;
+  const nums: number[] = [];
+  for (const part of parts) {
+    if (!/^\d{1,3}$/.test(part)) return undefined;
+    const n = Number(part);
+    if (n < 0 || n > 255) return undefined;
+    nums.push(n);
+  }
+  return [nums[0]!, nums[1]!, nums[2]!, nums[3]!];
+}
+
+function parseIpv6Groups(raw: string): number[] | undefined {
+  if (!raw.includes(":")) return undefined;
+  // Strip zone index if present (e.g. fe80::1%eth0)
+  const zoneIdx = raw.indexOf("%");
+  const addr = zoneIdx >= 0 ? raw.slice(0, zoneIdx) : raw;
+
+  const halves = addr.split("::");
+  if (halves.length > 2) return undefined;
+
+  const parseSide = (side: string): number[] | undefined => {
+    if (!side) return [];
+    const tokens = side.split(":");
+    const out: number[] = [];
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i]!;
+      if (tok.includes(".")) {
+        // Embedded IPv4 must be the final token
+        if (i !== tokens.length - 1) return undefined;
+        const ipv4 = parseIpv4(tok);
+        if (!ipv4) return undefined;
+        out.push((ipv4[0] << 8) | ipv4[1], (ipv4[2] << 8) | ipv4[3]);
+      } else {
+        if (!/^[0-9a-f]{1,4}$/i.test(tok)) return undefined;
+        out.push(parseInt(tok, 16));
+      }
+    }
+    return out;
+  };
+
+  const left = parseSide(halves[0]!);
+  if (!left) return undefined;
+
+  if (halves.length === 1) {
+    return left.length === 8 ? left : undefined;
+  }
+
+  const right = parseSide(halves[1]!);
+  if (!right) return undefined;
+  const missing = 8 - (left.length + right.length);
+  if (missing < 1) return undefined;
+  return [...left, ...new Array<number>(missing).fill(0), ...right];
+}
+
+/**
+ * Returns `true` if `hostname` refers to a loopback, RFC 1918 private,
+ * link-local / cloud metadata (`169.254.169.254`), or private IPv6 address.
+ */
+export function isPrivateHost(hostname: string): boolean {
+  let host = hostname.trim().toLowerCase();
+  if (host.startsWith("[") && host.endsWith("]")) {
+    host = host.slice(1, -1);
+  }
+  while (host.endsWith(".")) {
+    host = host.slice(0, -1);
+  }
+  if (!host) return true;
+
+  if (
+    host === "localhost" ||
+    host.endsWith(".localhost") ||
+    host === "metadata.google.internal" ||
+    host === "metadata.goog"
+  ) {
+    return true;
+  }
+
+  const ipv4 = parseIpv4(host);
+  if (ipv4) {
+    return isPrivateIpv4(ipv4[0], ipv4[1]);
+  }
+
+  const ipv6 = parseIpv6Groups(host);
+  if (ipv6) {
+    const allZero = ipv6.every((g) => g === 0);
+    if (allZero) return true; // ::
+    const isLoopback =
+      ipv6[0] === 0 &&
+      ipv6[1] === 0 &&
+      ipv6[2] === 0 &&
+      ipv6[3] === 0 &&
+      ipv6[4] === 0 &&
+      ipv6[5] === 0 &&
+      ipv6[6] === 0 &&
+      ipv6[7] === 1;
+    if (isLoopback) return true; // ::1
+    if ((ipv6[0]! & 0xfe00) === 0xfc00) return true; // fc00::/7 unique local
+    if ((ipv6[0]! & 0xffc0) === 0xfe80) return true; // fe80::/10 link-local
+
+    // IPv4-mapped (::ffff:0:0/96) or IPv4-compatible (::/96)
+    const zeroPrefix =
+      ipv6[0] === 0 &&
+      ipv6[1] === 0 &&
+      ipv6[2] === 0 &&
+      ipv6[3] === 0 &&
+      ipv6[4] === 0;
+    if (zeroPrefix && (ipv6[5] === 0xffff || ipv6[5] === 0)) {
+      const a = (ipv6[6]! >> 8) & 0xff;
+      const b = ipv6[6]! & 0xff;
+      return isPrivateIpv4(a, b);
+    }
+  }
+
+  return false;
+}
+
+export interface SafeUrlOptions {
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
+}
+
+/**
+ * Validate that an OAuth discovery, registration, or token endpoint URL is safe
+ * to fetch (prevents SSRF against loopback, RFC 1918, and cloud metadata IPs).
+ *
+ * By default (`allowPrivateAddresses: false`), requires `https:` and rejects
+ * loopback, RFC 1918, link-local / cloud metadata (`169.254.169.254`), `::1`,
+ * `fc00::/7`, `fe80::/10`, and `localhost`.
+ */
+export function assertSafeUrl(
+  url: string | URL,
+  opts?: SafeUrlOptions,
+): URL {
+  const parsed = typeof url === "string" ? new URL(url) : url;
+  if (parsed.protocol !== "https:" && parsed.protocol !== "http:") {
+    throw new OAuthError(
+      "invalid_request",
+      `Unsupported OAuth URL scheme: ${parsed.protocol}`,
+    );
+  }
+  if (opts?.allowPrivateAddresses) {
+    return parsed;
+  }
+  if (parsed.protocol !== "https:") {
+    throw new OAuthError(
+      "invalid_request",
+      `OAuth endpoint must use HTTPS (got ${parsed.href}); pass allowPrivateAddresses: true for local development`,
+    );
+  }
+  if (isPrivateHost(parsed.hostname)) {
+    throw new OAuthError(
+      "invalid_request",
+      `OAuth endpoint host "${parsed.hostname}" is a private or loopback address; pass allowPrivateAddresses: true to allow`,
+    );
+  }
+  return parsed;
+}
 
 /**
  * Parse the Bearer challenge from a `WWW-Authenticate` header value.
@@ -148,6 +323,8 @@ export function extractResourceMetadataUrl(res: Response): URL | undefined {
 export interface DiscoverProtectedResourceOptions {
   resourceMetadataUrl?: string | URL | undefined;
   protocolVersion?: string | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -180,6 +357,7 @@ export async function discoverOAuthProtectedResourceMetadata(
 
   let lastStatus: number | undefined;
   for (const url of urls) {
+    assertSafeUrl(url, { allowPrivateAddresses: opts?.allowPrivateAddresses });
     const response = await fetchFn(url, {
       headers: { Accept: "application/json" },
     });
@@ -222,7 +400,9 @@ export async function discoverOAuthProtectedResourceMetadata(
 }
 
 export interface DiscoverAuthorizationServerOptions {
-  protocolVersion?: string;
+  protocolVersion?: string | undefined;
+  /** Allow HTTP and private/loopback/link-local addresses (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /**
@@ -242,10 +422,12 @@ export interface DiscoverAuthorizationServerOptions {
  */
 export async function discoverAuthorizationServerMetadata(
   issuerUrl: string | URL,
-  _opts?: DiscoverAuthorizationServerOptions,
+  opts?: DiscoverAuthorizationServerOptions,
   fetchFn: FetchLike = fetch,
 ): Promise<OAuthMetadata | undefined> {
-  const parsed = typeof issuerUrl === "string" ? new URL(issuerUrl) : issuerUrl;
+  const parsed = assertSafeUrl(issuerUrl, {
+    allowPrivateAddresses: opts?.allowPrivateAddresses,
+  });
   const pathname = parsed.pathname.replace(/\/$/, "");
 
   const candidates: URL[] = pathname
@@ -260,6 +442,7 @@ export async function discoverAuthorizationServerMetadata(
       ];
 
   for (const url of candidates) {
+    assertSafeUrl(url, { allowPrivateAddresses: opts?.allowPrivateAddresses });
     let response: Response;
     try {
       response = await fetchFn(url, {

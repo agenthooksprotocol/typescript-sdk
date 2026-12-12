@@ -305,6 +305,7 @@ for (const [transport, mode, authenticatedUpload] of [
             : {}),
           ...(oauthProvider
             ? {
+                allowPrivateAddresses: true,
                 authProvider(context) {
                   return context.purpose === "upload"
                     ? undefined

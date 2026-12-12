@@ -645,6 +645,7 @@ export class Hooks {
             resourceMetadataUrl,
             scope,
             fetchFn: this.options.fetch,
+            allowPrivateAddresses: this.options.auth?.allowPrivateAddresses,
           }),
           signal,
         );

@@ -18,6 +18,9 @@ export {
   OAuthError,
   UnauthorizedError,
   ClientCredentialsProvider,
+  PrivateKeyJwtProvider,
+  JwtBearerProvider,
+  TokenExchangeProvider,
   InMemoryOAuthClientProvider,
   resolveBearerToken,
   resolveOAuthProvider,
@@ -36,6 +39,13 @@ export type {
   OAuthClientInformationFull,
   OAuthProtectedResourceMetadata,
   OAuthMetadata,
+  ClientCredentialsProviderOptions,
+  PrivateKeyJwtAlgorithm,
+  ClientAuthenticationContext,
+  PrivateKeyJwtProviderOptions,
+  JwtBearerProviderOptions,
+  TokenExchangeProviderOptions,
+  InMemoryOAuthClientProviderOptions,
 } from "./auth.js";
 export { Attachment, AttachmentContent, ContentManager } from "./content.js";
 export type { ContentUploadRequest, ContentManagerOptions } from "./content.js";

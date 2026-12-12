@@ -26,12 +26,15 @@ export {
 } from "./pkce.js";
 
 export {
+  isPrivateHost,
+  assertSafeUrl,
   parseWWWAuthenticate,
   extractResourceMetadataUrl,
   discoverOAuthProtectedResourceMetadata,
   discoverAuthorizationServerMetadata,
 } from "./discovery.js";
 export type {
+  SafeUrlOptions,
   DiscoverProtectedResourceOptions,
   DiscoverAuthorizationServerOptions,
 } from "./discovery.js";
@@ -54,11 +57,27 @@ export type {
 } from "./client.js";
 
 export {
+  JWT_BEARER_CLIENT_ASSERTION_TYPE,
+  JWT_BEARER_GRANT_TYPE,
+  TOKEN_EXCHANGE_GRANT_TYPE,
+  TOKEN_TYPE_ACCESS_TOKEN,
+  TOKEN_TYPE_REFRESH_TOKEN,
+  TOKEN_TYPE_ID_TOKEN,
+  TOKEN_TYPE_JWT,
+  TOKEN_TYPE_ID_JAG,
   ClientCredentialsProvider,
+  PrivateKeyJwtProvider,
+  JwtBearerProvider,
+  TokenExchangeProvider,
   InMemoryOAuthClientProvider,
 } from "./providers.js";
 export type {
   ClientCredentialsProviderOptions,
+  PrivateKeyJwtAlgorithm,
+  ClientAuthenticationContext,
+  PrivateKeyJwtProviderOptions,
+  JwtBearerProviderOptions,
+  TokenExchangeProviderOptions,
   InMemoryOAuthClientProviderOptions,
 } from "./providers.js";
 

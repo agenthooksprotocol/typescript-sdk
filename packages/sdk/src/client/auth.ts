@@ -13,6 +13,9 @@ export {
   OAuthError,
   UnauthorizedError,
   ClientCredentialsProvider,
+  PrivateKeyJwtProvider,
+  JwtBearerProvider,
+  TokenExchangeProvider,
   InMemoryOAuthClientProvider,
 } from "../oauth/index.js";
 export type {
@@ -24,6 +27,13 @@ export type {
   OAuthClientInformationFull,
   OAuthProtectedResourceMetadata,
   OAuthMetadata,
+  ClientCredentialsProviderOptions,
+  PrivateKeyJwtAlgorithm,
+  ClientAuthenticationContext,
+  PrivateKeyJwtProviderOptions,
+  JwtBearerProviderOptions,
+  TokenExchangeProviderOptions,
+  InMemoryOAuthClientProviderOptions,
 } from "../oauth/index.js";
 
 export interface AuthContext {
@@ -60,6 +70,8 @@ export interface ClientAuthOptions extends SecretResolver {
   bearerToken?:
     | string
     | ((context: AuthContext) => string | undefined | Promise<string | undefined>);
+  /** Allow HTTP and private/loopback/link-local OAuth endpoints during discovery and token exchange (default: `false`). */
+  allowPrivateAddresses?: boolean | undefined;
 }
 
 /** Portable default environment variable resolver (safe in non-Node runtimes). */
