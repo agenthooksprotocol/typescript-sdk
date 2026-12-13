@@ -1,5 +1,16 @@
 # Changelog
 
+## [0.20.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.19.0...agenthooksprotocol-v0.20.0) (2026-12-13)
+
+
+### ⚠ BREAKING CHANGES
+
+* **oauth:** expose token failures and support host-owned refresh ([#66](https://github.com/agenthooksprotocol/typescript-sdk/issues/66))
+
+### Features
+
+* **oauth:** expose token failures and support host-owned refresh ([#66](https://github.com/agenthooksprotocol/typescript-sdk/issues/66)) ([005b88d](https://github.com/agenthooksprotocol/typescript-sdk/commit/005b88d81ce958caaa3ff80b97d4059645115ca8))
+
 ## [0.19.0](https://github.com/agenthooksprotocol/typescript-sdk/compare/agenthooksprotocol-v0.18.0...agenthooksprotocol-v0.19.0) (2026-12-12)
 
 
