@@ -16,6 +16,7 @@ export type { Form, FormResult } from "./forms.js";
 export {
   auth,
   OAuthError,
+  TokenEndpointError,
   UnauthorizedError,
   ClientCredentialsProvider,
   PrivateKeyJwtProvider,

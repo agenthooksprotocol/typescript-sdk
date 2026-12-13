@@ -81,6 +81,7 @@ export interface OAuthMetadata {
   revocation_endpoint_auth_methods_supported?: string[];
   introspection_endpoint?: string;
   introspection_endpoint_auth_methods_supported?: string[];
+  authorization_response_iss_parameter_supported?: boolean;
   code_challenge_methods_supported?: string[];
   client_id_metadata_document_supported?: boolean;
   [key: string]: unknown;
@@ -117,6 +118,29 @@ export class OAuthError extends Error {
     this.errorCode = errorCode;
     if (errorDescription !== undefined) this.errorDescription = errorDescription;
     if (errorUri !== undefined) this.errorUri = errorUri;
+  }
+}
+
+const TOKEN_REJECTIONS = new Set([
+  "invalid_request", "invalid_client", "invalid_grant", "unauthorized_client",
+  "unsupported_grant_type", "invalid_scope", "invalid_target", "access_denied",
+]);
+
+/** Non-success token response. Never retains the response body or description. */
+export class TokenEndpointError extends OAuthError {
+  readonly retryable: boolean;
+
+  constructor(
+    readonly status: number,
+    readonly retryAfter: string | undefined,
+    readonly oauthError: string | undefined,
+    readonly refresh: boolean,
+  ) {
+    super(oauthError ?? "server_error");
+    this.name = "TokenEndpointError";
+    this.message = `OAuth token endpoint returned HTTP ${status}`;
+    this.retryable = status === 408 || status === 429 ||
+      (status >= 500 && status <= 599) || !TOKEN_REJECTIONS.has(this.errorCode);
   }
 }
 

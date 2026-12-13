@@ -15,6 +15,7 @@ import {
 import { generatePKCEChallenge } from "./pkce.js";
 import {
   OAuthError,
+  TokenEndpointError,
   type AuthResult,
   type FetchLike,
   type OAuthClientInformation,
@@ -46,11 +47,13 @@ function validateRedirectUrl(redirectUrl: string | URL): URL {
   return parsed;
 }
 
-function canonicalResourceUrl(serverUrl: string | URL): URL {
-  const parsed =
-    typeof serverUrl === "string" ? new URL(serverUrl) : new URL(serverUrl.href);
-  parsed.hash = "";
-  return parsed;
+// Preserve the literal RFC 8707 audience, including default ports and root paths.
+export function resourceIdentifier(value: string | URL): string {
+  const resource = String(value).split("#", 1)[0]!;
+  if (!resource || /[\x00-\x20\x7f]/.test(resource)) {
+    throw new OAuthError("invalid_target", "Invalid resource identifier");
+  }
+  return resource;
 }
 
 function isValidClientMetadataUrl(url: string): boolean {
@@ -88,6 +91,34 @@ async function parseErrorResponse(response: Response): Promise<OAuthError> {
     "server_error",
     `OAuth request failed with HTTP ${response.status}`,
   );
+}
+
+async function requestTokens(
+  fetchFn: FetchLike,
+  endpoint: URL,
+  headers: Headers,
+  params: URLSearchParams,
+  signal?: AbortSignal,
+): Promise<OAuthTokens> {
+  signal?.throwIfAborted();
+  const response = await fetchFn(endpoint, {
+    method: "POST",
+    headers,
+    body: params.toString(),
+    ...(signal && { signal }),
+  });
+  const body: unknown = await response.json().catch(() => undefined);
+  if (!response.ok) {
+    const code = body && typeof body === "object" && "error" in body
+      ? body.error : undefined;
+    throw new TokenEndpointError(
+      response.status,
+      response.headers.get("Retry-After") ?? undefined,
+      typeof code === "string" ? code : undefined,
+      params.get("grant_type") === "refresh_token",
+    );
+  }
+  return parseTokens(body);
 }
 
 function parseTokens(data: unknown): OAuthTokens {
@@ -229,8 +260,9 @@ export async function startAuthorization(
   const validatedRedirect = validateRedirectUrl(redirectUrl);
 
   if (
-    metadata?.code_challenge_methods_supported &&
-    !metadata.code_challenge_methods_supported.includes("S256")
+    metadata?.code_challenge_methods_supported !== undefined &&
+    (!Array.isArray(metadata.code_challenge_methods_supported) ||
+      !metadata.code_challenge_methods_supported.includes("S256"))
   ) {
     throw new OAuthError(
       "invalid_request",
@@ -257,7 +289,7 @@ export async function startAuthorization(
     authorizationUrl.searchParams.set("scope", scope);
   }
   if (resource) {
-    authorizationUrl.searchParams.set("resource", String(resource));
+    authorizationUrl.searchParams.set("resource", resourceIdentifier(resource));
   }
 
   return { authorizationUrl, codeVerifier: code_verifier };
@@ -311,7 +343,7 @@ export async function exchangeAuthorization(
     redirect_uri: String(redirectUri),
   });
   if (resource) {
-    params.set("resource", String(resource));
+    params.set("resource", resourceIdentifier(resource));
   }
 
   await applyClientAuthentication(
@@ -323,23 +355,14 @@ export async function exchangeAuthorization(
     addClientAuthentication,
   );
 
-  const response = await fetchFn(tokenEndpoint, {
-    method: "POST",
-    headers,
-    body: params.toString(),
-  });
-
-  if (!response.ok) {
-    throw await parseErrorResponse(response);
-  }
-
-  return parseTokens(await response.json());
+  return requestTokens(fetchFn, tokenEndpoint, headers, params);
 }
 
 export interface RefreshAuthorizationOptions {
   metadata?: OAuthMetadata | undefined;
   clientInformation: OAuthClientInformation;
   refreshToken: string;
+  signal?: AbortSignal | undefined;
   resource?: string | URL | undefined;
   scope?: string | undefined;
   addClientAuthentication?: OAuthClientProvider["addClientAuthentication"] | undefined;
@@ -357,6 +380,7 @@ export async function refreshAuthorization(
     metadata,
     clientInformation,
     refreshToken,
+    signal,
     resource,
     scope,
     addClientAuthentication,
@@ -380,7 +404,7 @@ export async function refreshAuthorization(
     refresh_token: refreshToken,
   });
   if (resource) {
-    params.set("resource", String(resource));
+    params.set("resource", resourceIdentifier(resource));
   }
   if (scope) {
     params.set("scope", scope);
@@ -395,17 +419,7 @@ export async function refreshAuthorization(
     addClientAuthentication,
   );
 
-  const response = await fetchFn(tokenEndpoint, {
-    method: "POST",
-    headers,
-    body: params.toString(),
-  });
-
-  if (!response.ok) {
-    throw await parseErrorResponse(response);
-  }
-
-  const tokens = parseTokens(await response.json());
+  const tokens = await requestTokens(fetchFn, tokenEndpoint, headers, params, signal);
   // Preserve existing refresh_token if the server did not rotate it.
   if (!tokens.refresh_token) {
     tokens.refresh_token = refreshToken;
@@ -458,7 +472,7 @@ export async function fetchToken(
   });
   const params = new URLSearchParams(inputParams);
   if (resource && !params.has("resource")) {
-    params.set("resource", String(resource));
+    params.set("resource", resourceIdentifier(resource));
   }
 
   await applyClientAuthentication(
@@ -470,17 +484,7 @@ export async function fetchToken(
     addClientAuthentication,
   );
 
-  const response = await fetchFn(tokenEndpoint, {
-    method: "POST",
-    headers,
-    body: params.toString(),
-  });
-
-  if (!response.ok) {
-    throw await parseErrorResponse(response);
-  }
-
-  return parseTokens(await response.json());
+  return requestTokens(fetchFn, tokenEndpoint, headers, params);
 }
 
 function coversScopes(
@@ -527,6 +531,7 @@ export async function auth(
     allowPrivateAddresses,
   }: AuthOptions,
 ): Promise<AuthResult> {
+  const resource = resourceIdentifier(serverUrl);
   let resourceMetadata: OAuthProtectedResourceMetadata | undefined;
   try {
     resourceMetadata = await discoverOAuthProtectedResourceMetadata(
@@ -541,10 +546,6 @@ export async function auth(
     }
     // Server may not serve RFC 9728 metadata; fall back to server origin as AS.
   }
-
-  const resource = resourceMetadata?.resource
-    ? new URL(resourceMetadata.resource)
-    : canonicalResourceUrl(serverUrl);
 
   const authorizationServerUrl = resourceMetadata?.authorization_servers?.[0]
     ? new URL(resourceMetadata.authorization_servers[0])
@@ -648,8 +649,9 @@ export async function auth(
   // Step B: Try refreshing an existing refresh_token if available.
   const existingTokens = await provider.tokens();
   if (existingTokens?.refresh_token && clientInformation) {
+    let refreshed: OAuthTokens | undefined;
     try {
-      const refreshed = await refreshAuthorization(authorizationServerUrl, {
+      refreshed = await refreshAuthorization(authorizationServerUrl, {
         metadata,
         clientInformation,
         refreshToken: existingTokens.refresh_token,
@@ -659,18 +661,15 @@ export async function auth(
         fetchFn,
         allowPrivateAddresses,
       });
-      if (coversScopes(refreshed.scope, scope)) {
-        await provider.saveTokens(refreshed);
-        return "AUTHORIZED";
-      }
-      // Refreshed token did not cover stepped-up scope; fall through to re-authorize.
     } catch (error) {
-      if (error instanceof OAuthError && error.errorCode === "invalid_client") {
-        await provider.invalidateCredentials?.("all");
-      } else {
-        await provider.invalidateCredentials?.("tokens");
-      }
+      if (!(error instanceof TokenEndpointError) || error.retryable) throw error;
+      await provider.invalidateCredentials?.(error.errorCode === "invalid_client" ? "all" : "tokens");
     }
+    if (refreshed && coversScopes(refreshed.scope, scope)) {
+      await provider.saveTokens(refreshed);
+      return "AUTHORIZED";
+    }
+    // A rejected grant or insufficient scope requires re-authorization.
   }
 
   // Step C: Non-interactive grant via provider.prepareTokenRequest

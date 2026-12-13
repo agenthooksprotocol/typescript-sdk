@@ -4,6 +4,7 @@
 
 export {
   OAuthError,
+  TokenEndpointError,
   UnauthorizedError,
 } from "./types.js";
 export type {
@@ -18,6 +19,9 @@ export type {
   WWWAuthenticateChallenge,
   OAuthClientProvider,
 } from "./types.js";
+
+export { startRefresh } from "./refresh.js";
+export type { StartRefreshOptions, RefreshTask } from "./refresh.js";
 
 export {
   generateCodeVerifier,

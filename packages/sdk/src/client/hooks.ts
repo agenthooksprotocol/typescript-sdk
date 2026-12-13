@@ -1,3 +1,4 @@
+import { raceAbort } from "../abort.js";
 import {
   _projectHostInput,
   ownedAttachment,
@@ -1615,19 +1616,6 @@ function isNarrower(
 function combineSignals(first: AbortSignal, second?: AbortSignal): AbortSignal {
   return second ? AbortSignal.any([first, second]) : first;
 }
-function raceAbort<T>(promise: Promise<T>, signal: AbortSignal): Promise<T> {
-  return new Promise((resolve, reject) => {
-    const abort = () => reject(signal.reason);
-    signal.addEventListener("abort", abort, { once: true });
-    promise
-      .then(resolve, reject)
-      .finally(() => signal.removeEventListener("abort", abort));
-    // The operation already exists: own its rejection even if cancellation
-    // occurred synchronously while constructing it.
-    if (signal.aborted) abort();
-  });
-}
-
 function secureEndpoint(value: string): void {
   const url = new URL(value);
   const loopback = ["localhost", "127.0.0.1", "[::1]"].includes(url.hostname);
