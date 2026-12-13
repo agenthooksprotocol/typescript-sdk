@@ -11,6 +11,7 @@ import type { OAuthClientProvider } from "../oauth/types.js";
 export {
   auth,
   OAuthError,
+  TokenEndpointError,
   UnauthorizedError,
   ClientCredentialsProvider,
   PrivateKeyJwtProvider,

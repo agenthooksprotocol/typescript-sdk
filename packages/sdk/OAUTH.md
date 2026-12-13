@@ -47,6 +47,35 @@ if (result === "REDIRECT") {
    - Runs `provider.prepareTokenRequest()` for non-interactive grants such as `client_credentials`.
    - Otherwise generates a PKCE S256 challenge, calls `provider.saveCodeVerifier()` and `provider.redirectToAuthorization()`, and returns `"REDIRECT"`. HTTP loopback redirects allow `127.0.0.1`, `[::1]`, and `localhost`.
 
+Pass `serverUrl` as a string when audience spelling matters. `auth()` uses it as the RFC 8707 resource, excluding the fragment, even when discovery returns a different resource. A `URL` object may already have normalized the port or trailing slash.
+
+For browser callbacks, `discoverAuthorizationServerMetadata()` exposes `authorization_response_iss_parameter_supported`. If true, require `iss` and compare it with the selected issuer before exchanging the code. The host owns callback validation. Only browser authorization checks advertised S256 support.
+
+### Handle token failures
+
+Token endpoint HTTP errors throw `TokenEndpointError`, a subclass of `OAuthError`. Inspect `status`, `oauthError` (if supplied), `refresh`, and `retryable`. `retryAfter` preserves the server's seconds or HTTP date. Error bodies and descriptions are omitted. HTTP 408, 429, 5xx, and unknown or missing OAuth codes are retryable. `auth()` propagates transient refresh failures without clearing tokens; explicit terminal rejections can trigger reauthorization.
+
+### Share a refresh across requests
+
+Use `startRefresh` from `agenthooksprotocol/oauth` instead of automatic refresh when the host leases a grant and controls publication. Keep one task per lease in the session. Pass the issuer, resource and client ID recorded with the lease so the SDK can reject mismatches before exchange. For example, with a host store that checks the lease version, cancellation and deadline atomically at commit:
+
+```ts
+const deadline = Date.now() + 10_000;
+const task = startRefresh(issuer, {
+  metadata, clientInformation, resource, deadline,
+  grant: {
+    issuer: lease.issuer, resource: lease.resource,
+    clientId: lease.clientId, refreshToken: lease.refreshToken,
+  },
+  publish: (tokens, signal) =>
+    store.replaceIfCurrent(lease.version, tokens, signal, deadline), // Promise<boolean>
+});
+await task.wait(requestSignal);
+const current = await store.load();
+```
+
+Canceling a waiter leaves the exchange running. `wait()` returns no credentials. Return `false` from `publish` if logout or a newer login superseded the lease. Call `task.shutdown()` on session close. Shutdown or expiry aborts the task signal and releases waiters, but cannot undo a rotation or force custom store code to stop. If the new token was lost, sign in again.
+
 ## Unattended and workload identity flows
 
 ### `ClientCredentialsProvider`

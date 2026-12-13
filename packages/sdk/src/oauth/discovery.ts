@@ -471,6 +471,10 @@ export async function discoverAuthorizationServerMetadata(
         `Invalid authorization server metadata returned from ${url.href}`,
       );
     }
+    if ("authorization_response_iss_parameter_supported" in data &&
+        typeof data.authorization_response_iss_parameter_supported !== "boolean") {
+      throw new Error("Invalid authorization_response_iss_parameter_supported");
+    }
     return data as OAuthMetadata;
   }
 
